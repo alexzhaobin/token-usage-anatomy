@@ -19,3 +19,5 @@ export const DEFAULT_KEEP_WARM = 0
 export const KEEP_WARM_ON = 2
 /** The most the setting allows: a forgotten session stops costing after this many. */
 export const MAX_KEEP_WARM = 12
+/** An offer that was answered is made again this long after, while what it offers is still off. */
+export const OFFER_AGAIN_MS = 24 * ONE_HOUR

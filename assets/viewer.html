@@ -7,12 +7,18 @@
 <!--
   Token Usage Anatomy: the viewer for the log folder this page sits in.
 
-  It reads three kinds of file beside it, all written by the mod:
+  It reads four kinds of file beside it, all written by the mod:
     usage-index.js   window.TUA_INDEX: the sessions, newest first
     pricing.js       window.TUA_PRICES: the price table the rows were priced with
+    settings.js      window.TUA_SETTINGS: keep-warm and the automatic handoff, on or off
     data/<id>.js     window.TUA_DATA batches: each session's log rows as text
   A page opened from disk cannot fetch the .jsonl logs themselves, hence
   the .js copies. It can also read .jsonl files you open or drop on it.
+
+  It writes one file, and only when you press a switch in its Settings panel:
+    settings-request.json   what you asked for, which the mod reads
+  The browser asks you for the folder first (Chrome and Edge; elsewhere the
+  switch copies the command to run in Claude Code instead).
 
   Nothing here talks to the network. There are no libraries: the charts
   are hand-built SVG, and every piece of logged text is set as text, never
@@ -138,6 +144,25 @@
     margin: 0 0 16px;
   }
   .lede { color: var(--muted); margin: 0 0 12px; max-width: 75ch; }
+  .setting { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 0 0 8px; }
+  .setting .name { font-weight: 650; min-width: 15ch; }
+  .setting .value { font-variant-numeric: tabular-nums; min-width: 9ch; }
+  .setting .more { color: var(--muted); flex: 1 1 28ch; }
+  .setting button[disabled] { opacity: 0.55; cursor: default; }
+  #settings { padding: 16px; }
+  #settings .head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  #settings .note { color: var(--muted); margin: 0; overflow-wrap: anywhere; }
+  #settings .note:empty { display: none; }
+  #settings-dialog {
+    width: min(720px, calc(100vw - 32px));
+    padding: 0;
+    background: var(--card);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  }
+  #settings-dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
   .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 12px; margin: 0 0 16px; }
   .tile { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; min-width: 0; }
   .tile .name { color: var(--muted); font-size: 12px; }
@@ -208,6 +233,7 @@
 </style>
 <script src="usage-index.js"></script>
 <script src="pricing.js"></script>
+<script src="settings.js"></script>
 </head>
 <body>
 <header>
@@ -225,9 +251,11 @@
     <input type="file" id="file-input" class="visually-hidden" multiple accept=".jsonl,.json,.txt" tabindex="-1" aria-hidden="true">
     <button type="button" id="reload">Reload</button>
     <button type="button" id="theme">Theme: auto</button>
+    <button type="button" id="open-settings" aria-haspopup="dialog" hidden>Settings</button>
   </div>
 </header>
 <main id="main"></main>
+<dialog id="settings-dialog" aria-labelledby="settings-title"></dialog>
 <div id="tip" role="tooltip" hidden></div>
 <p id="live" class="visually-hidden" aria-live="polite"></p>
 <script>
@@ -383,6 +411,14 @@
     hidden: new Set(),
     /** The snapshot picked in "What fills the context window". */
     snapshot: null,
+    /** Keep-warm and the automatic handoff as the mod last wrote them; null in a folder without settings.js. */
+    settings: null,
+    /** What a switch here asked for and the mod has not taken yet, by setting. */
+    asked: {},
+    /** The line under the switches: what happened to the last press. */
+    note: '',
+    /** This page's folder, once the browser let the page write to it. */
+    folder: null,
   }
 
   function sessionFor(id) {
@@ -399,6 +435,7 @@
         contexts: [],
         compacts: [],
         keepWarms: [],
+        handoffs: [],
         newerRows: 0,
         badLines: 0,
       }
@@ -432,6 +469,7 @@
       else if (row.kind === 'context') session.contexts.push(normaliseContext(row, session, at))
       else if (row.kind === 'compact') session.compacts.push({ session, at, trigger: row.trigger, before: num(row.tokensBefore), after: num(row.tokensAfter), summarizer: row.summarizer })
       else if (row.kind === 'keepwarm') session.keepWarms.push({ session, at, outcome: row.outcome, read: num(row.cacheReadTokens), usd: num(row.estCostUsd) })
+      else if (row.kind === 'handoff') session.handoffs.push({ session, at, isAuto: row.isAuto === true, read: num(row.cacheReadTokens), usd: num(row.estCostUsd) })
       else if (row.kind === 'session' && typeof row.title === 'string') session.title = row.title
     }
   }
@@ -667,9 +705,10 @@
     const contexts = sessions.flatMap(s => s.contexts).sort(byTime)
     const compacts = sessions.flatMap(s => s.compacts).sort(byTime)
     const keepWarms = sessions.flatMap(s => s.keepWarms).sort(byTime)
+    const handoffs = sessions.flatMap(s => s.handoffs).sort(byTime)
     const order = new Map(sessions.map((s, i) => [s, i + 1]))
     for (const session of sessions) findMisses(session)
-    return { isAll, sessions, prompts, contexts, compacts, keepWarms, order }
+    return { isAll, sessions, prompts, contexts, compacts, keepWarms, handoffs, order }
   }
 
   /** The cache stores at least this many tokens at a time; a smaller drop is no miss. */
@@ -776,12 +815,13 @@
     }
 
     if (view.prompts.length === 0) {
-      main.append(emptyState(view, one))
+      append(main, [emptyState(view, one)])
       return
     }
 
     const width = Math.max(260, main.clientWidth - 34)
-    main.append(
+    // Through append(): a card with nothing to show is null, which it leaves out.
+    append(main, [
       tiles(view),
       insightsCard(view),
       promptsCard(view, width),
@@ -795,6 +835,230 @@
       promptTableCard(view),
       requestTableCard(view),
       notesCard(view),
+    ])
+  }
+
+  // ---------------------------------------------------------------- settings
+  //
+  // The two things the mod sends only once turned on, in a panel the
+  // header's Settings button opens. A page opened from disk cannot reach
+  // Claude Code, so a switch writes what was asked to settings-request.json
+  // in this folder (the browser asks for the folder first), every open
+  // session reads that within a few seconds, and the mod writes the outcome
+  // to settings.js, which the page then loads again.
+
+  const REQUEST_FILE = 'settings-request.json'
+  const SWITCHES = [
+    {
+      key: 'keepWarm',
+      name: 'Keep-warm',
+      command: 'keepwarm',
+      on: 2,
+      off: 0,
+      isOn: settings => settings.keepWarm > 0,
+      onText: settings => `renews the prompt cache up to ${plural(settings.keepWarm, 'time')} after your last prompt, each with one small request`,
+      offText: 'the prompt cache lapses 5 minutes or 1 hour after your last request',
+    },
+    {
+      key: 'autoHandoff',
+      name: 'Automatic handoff',
+      command: 'autohandoff',
+      on: true,
+      off: false,
+      isOn: settings => settings.autoHandoff,
+      onText: () => 'writes a handoff prompt for a new chat, with one request, just before the cache lapses for good',
+      offText: 'a handoff prompt is written only when you ask',
+    },
+  ]
+
+  function readSettings() {
+    const settings = window.TUA_SETTINGS
+    return settings && typeof settings === 'object' && typeof settings.keepWarm === 'number' && typeof settings.autoHandoff === 'boolean'
+      ? { keepWarm: settings.keepWarm, autoHandoff: settings.autoHandoff }
+      : null
+  }
+
+  /** This page's folder as the address bar has it, for finding it in the browser's dialog. */
+  function folderPath() {
+    let path = location.pathname
+    try {
+      path = decodeURIComponent(path)
+    } catch (error) {
+      // Left as the address bar has it.
+    }
+    path = path.replace(/\/[^/]*$/, '')
+    return /^\/[A-Za-z]:/.test(path) ? path.slice(1).replace(/\//g, '\\') : path
+  }
+
+  async function copy(text) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch (error) {
+      return false
+    }
+  }
+
+  /** The folder the browser was last given, kept so later visits need one confirmation, not the dialog. */
+  function folderDb(mode, act) {
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open('token-usage-anatomy', 1)
+      open.onupgradeneeded = () => open.result.createObjectStore('folders')
+      open.onerror = () => reject(open.error)
+      open.onsuccess = () => {
+        const request = act(open.result.transaction('folders', mode).objectStore('folders'))
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      }
+    })
+  }
+
+  /** Whether a folder is the one this page sits in: its name, and the page in it. */
+  async function isThisFolder(folder) {
+    const name = folderPath().split(/[\\/]/).pop()
+    if (name && folder.name !== name) return false
+    try {
+      await folder.getFileHandle('viewer.html')
+      return true
+    } catch (error) {
+      return false
+    }
+  }
+
+  function failure(name) {
+    const error = new Error(name)
+    error.name = name
+    return error
+  }
+
+  /** This page's folder, writable: the one kept from an earlier visit, or the one picked now. */
+  async function writableFolder() {
+    if (state.folder) return state.folder
+    const access = { mode: 'readwrite' }
+    let folder = await folderDb('readonly', store => store.get(folderPath())).catch(() => undefined)
+    if (folder && typeof folder.queryPermission === 'function') {
+      const isAllowed = (await folder.queryPermission(access)) === 'granted' || (await folder.requestPermission(access)) === 'granted'
+      if (!isAllowed) throw failure('AbortError')
+      if (!(await isThisFolder(folder))) folder = undefined
+    } else {
+      folder = undefined
+    }
+    if (!folder) {
+      const isCopied = await copy(folderPath())
+      setNote(`The browser asks once for this page's folder, to write the change there: ${folderPath()}${isCopied ? ' (copied: in the macOS dialog press ⌘⇧G and paste it, in the Windows dialog paste it into the address bar)' : ''}.`)
+      folder = await window.showDirectoryPicker({ id: 'token-usage-anatomy', mode: 'readwrite' })
+      if (!(await isThisFolder(folder))) throw failure('WrongFolder')
+    }
+    folderDb('readwrite', store => store.put(folder, folderPath())).catch(() => undefined)
+    state.folder = folder
+    return folder
+  }
+
+  function setNote(text) {
+    state.note = text
+    const note = document.querySelector('#settings .note')
+    if (note) note.textContent = text
+  }
+
+  /** Draws the panel again, and keeps the keyboard where it was: on the same switch, or on Close while that one waits. */
+  function redrawSettings() {
+    const dialog = document.getElementById('settings-dialog')
+    const hadFocus = dialog.contains(document.activeElement)
+    const row = hadFocus ? document.activeElement.closest('[data-setting]') : null
+    dialog.replaceChildren(settingsPanel())
+    if (!hadFocus) return
+    const button = row ? dialog.querySelector(`[data-setting="${row.getAttribute('data-setting')}"] button:not([disabled])`) : null
+    ;(button || dialog.querySelector('.head button')).focus()
+  }
+
+  function openSettings() {
+    const dialog = document.getElementById('settings-dialog')
+    if (dialog.open) return
+    // An earlier visit's note is dropped, unless what it says is still being waited for.
+    if (Object.keys(state.asked).length === 0) state.note = ''
+    dialog.replaceChildren(settingsPanel())
+    if (typeof dialog.showModal === 'function') dialog.showModal()
+    else dialog.setAttribute('open', '')
+  }
+
+  function closeSettings() {
+    const dialog = document.getElementById('settings-dialog')
+    if (typeof dialog.close === 'function') dialog.close()
+    else dialog.removeAttribute('open')
+  }
+
+  /** Loads settings.js again until it says what was asked, for a while. */
+  async function awaitSettings(entry, value) {
+    for (let tries = 0; tries < 14 && state.asked[entry.key] === value; tries += 1) {
+      await new Promise(resolve => setTimeout(resolve, 1500))
+      await loadScript('settings.js?' + Date.now())
+      const settings = readSettings()
+      if (settings) state.settings = settings
+      if (settings && entry.isOn(settings) === (value !== entry.off)) {
+        delete state.asked[entry.key]
+        setNote(`${entry.name} is ${value === entry.off ? 'off' : 'on'}.`)
+        redrawSettings()
+        return
+      }
+    }
+    if (state.asked[entry.key] === value) setNote(`${entry.name}: asked for. No open Claude Code session has taken it yet; the next one that starts will.`)
+  }
+
+  /** A switch pressed: write what was asked where the mod reads it, or, where the browser cannot, hand over the command. */
+  async function flip(entry, value) {
+    const command = `/token-anatomy ${entry.command} ${value === entry.off ? 'off' : 'on'}`
+    if (typeof window.showDirectoryPicker !== 'function') {
+      const isCopied = await copy(command)
+      setNote(`This browser cannot write the change for Claude Code to read (Chrome and Edge can). ${isCopied ? `Copied ${command}: paste it into Claude Code.` : `Run ${command} in Claude Code.`}`)
+      return
+    }
+    try {
+      const folder = await writableFolder()
+      const file = await folder.getFileHandle(REQUEST_FILE, { create: true })
+      let request = {}
+      try {
+        request = JSON.parse(await (await file.getFile()).text())
+      } catch (error) {
+        request = {}
+      }
+      if (!request || typeof request !== 'object' || Array.isArray(request)) request = {}
+      // Each setting keeps its own time, so this change does not repeat an older one to the other.
+      request[entry.key] = { value, at: Date.now() }
+      const out = await file.createWritable()
+      await out.write(JSON.stringify(request) + '\n')
+      await out.close()
+      state.asked[entry.key] = value
+      setNote(`${entry.name}: asked for. An open Claude Code session takes it within a few seconds.`)
+      redrawSettings()
+      awaitSettings(entry, value)
+    } catch (error) {
+      if (error && error.name === 'AbortError') setNote('Nothing changed: the browser was not given the folder.')
+      else if (error && error.name === 'WrongFolder') setNote(`Nothing changed: that is not this page's folder. Press the switch again and choose ${folderPath()}.`)
+      else setNote(`The change could not be written (${error && error.message ? error.message : 'unknown error'}). Run ${command} in Claude Code instead.`)
+    }
+  }
+
+  function settingsPanel() {
+    const settings = state.settings
+    return h(
+      'section',
+      { id: 'settings' },
+      h('div', { class: 'head' }, h('h2', { id: 'settings-title', text: 'Settings' }), h('button', { type: 'button', text: 'Close', onclick: closeSettings })),
+      h('p', { class: 'lede', text: 'Two things the mod sends only once you turn them on. They apply to every Claude Code session on this machine.' }),
+      SWITCHES.map(entry => {
+        const isOn = entry.isOn(settings)
+        const asked = state.asked[entry.key]
+        const isAsked = asked !== undefined && (asked !== entry.off) !== isOn
+        return h(
+          'div',
+          { class: 'setting', 'data-setting': entry.key },
+          h('span', { class: 'name', text: entry.name }),
+          h('span', { class: 'value', text: isAsked ? (asked === entry.off ? 'Turning off…' : 'Turning on…') : isOn ? 'On' : 'Off' }),
+          h('span', { class: 'more', text: isOn ? entry.onText(settings) : entry.offText }),
+          h('button', { type: 'button', disabled: isAsked, text: isOn ? 'Turn off' : 'Turn on', onclick: () => flip(entry, isOn ? entry.off : entry.on) }),
+        )
+      }),
+      h('p', { class: 'note', role: 'status', text: state.note }),
     )
   }
 
@@ -895,6 +1159,13 @@
     }
     const late = view.keepWarms.filter(w => w.outcome === 'missed')
     if (late.length > 0) out.push(`${plural(late.length, 'keep-warm request')} read less than was cached, because the cache had lapsed or the start of the context had changed, and paid to write the rest again; no more were sent after ${late.length === 1 ? 'it' : 'each'}.`)
+
+    // Handoff prompts written for a new chat.
+    if (view.handoffs.length > 0) {
+      const unasked = view.handoffs.filter(h => h.isAuto).length
+      const handoffUsd = sum(view.handoffs, h => h.usd)
+      out.push(`A handoff prompt for a new chat was written ${plural(view.handoffs.length, 'time')}${unasked > 0 ? ` (${unasked === view.handoffs.length ? (unasked === 1 ? 'it' : 'all') : unasked} just before the cache lapsed, unasked)` : ''}, each with one request over the conversation${handoffUsd > 0 ? `: about ${fmtUsd(handoffUsd)} at API list prices` : ''}.`)
+    }
 
     // Context re-sent with every request.
     if (peak > 0 && input / peak >= 3) {
@@ -1625,6 +1896,7 @@
   function start() {
     applyTheme()
     applyUnit()
+    state.settings = readSettings()
     readIndex()
     drain()
     fillPicker()
@@ -1637,6 +1909,14 @@
       state.theme = order[(order.indexOf(state.theme) + 1) % order.length]
       keep('tua-theme', state.theme)
       applyTheme()
+    })
+    // The Settings button, only in a folder where the mod has said what the settings are.
+    const settingsDialog = document.getElementById('settings-dialog')
+    document.getElementById('open-settings').hidden = !state.settings
+    document.getElementById('open-settings').addEventListener('click', openSettings)
+    // A press outside the panel lands on the dialog itself, which closes it.
+    settingsDialog.addEventListener('click', event => {
+      if (event.target === settingsDialog) closeSettings()
     })
     const input = document.getElementById('file-input')
     document.getElementById('open-files').addEventListener('click', () => input.click())

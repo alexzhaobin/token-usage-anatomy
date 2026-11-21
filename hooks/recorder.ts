@@ -12,16 +12,20 @@ import type { Host } from './io'
 import { Logbook } from './logbook'
 import type { Ports } from './ports'
 import { costParts, total } from './pricing'
-import { buildCompactRow, buildContextRow, buildKeepWarmRow, buildPromptRow, buildRequestRows, labelOf, preloadedOf } from './rows'
+import { buildCompactRow, buildContextRow, buildHandoffRow, buildKeepWarmRow, buildPromptRow, buildRequestRows, labelOf, preloadedOf } from './rows'
 import type { Row } from './rows'
+import { REQUEST_FILE, SETTINGS_FILE, parseRequest, settingsScript } from './request'
+import type { SettingsRequest } from './request'
+import { adviceFor, isFresh, isHandoffWorthIt } from './advice'
 import { tokensShort } from './format'
+import { HANDOFF_PROMPT, failureText, handoffPath, textTokens } from './handoff'
 import { FIVE_MINUTES, KEEP_WARM_ON, MAX_ROWS, ONE_HOUR, initialCache } from './state'
 import { MIN_CACHE_LOST, cacheLostOf, cachedAfter, contextOf, mergeTools, noTokens, priceStep, tokenParts, tokenTotal } from './steps'
 import type { CharCounts, Step, ToolStat } from './steps'
 import { Agents, priceAgents, summarise } from './subagents'
 import { matchSteps } from './transcript'
 import type { TranscriptEntry } from './transcript'
-import { WARM_PROMPT, isWarmDue, warmOutcome, warmedClock } from './warm'
+import { WARM_PROMPT, isLapsing, isWarmDue, readClock, warmOutcome, warmedClock } from './warm'
 import type { CacheClock, CostRow } from '../types'
 
 export type Config = {
@@ -31,7 +35,14 @@ export type Config = {
   logDir: string
   /** Keep-warm requests after the last prompt; 0 sends none. */
   keepWarm: number
+  /** Write a handoff in the cache's last minute, once any keep-warm requests are used up. Off until turned on. */
+  autoHandoff: boolean
 }
+
+/** What asking for a handoff prompt came to. */
+export type HandoffResult =
+  | { isWritten: true; path: string; text: string; tokens: number; costUsd: number; isReused: boolean }
+  | { isWritten: false; reason: string }
 
 type Turn = {
   turnId: string
@@ -46,6 +57,8 @@ type Turn = {
   keepWarm?: KeepWarmSum
   /** What the first request read from a cache kept warm past its lifetime. */
   cacheKept?: number
+  /** What handoff prompts written since the prompt before cost. */
+  handoffUsd?: number
 }
 
 type KeepWarmSum = { requests: number; cacheReadTokens: number; costUsd: number }
@@ -109,6 +122,11 @@ export class Recorder {
   private hasCompacted = false
   private isWarming = false
   private hasHinted = false
+  private hasSuggested = false
+  /** What handoff prompts cost since the last prompt, for that prompt's row. */
+  private handoffUsd = 0
+  /** The prompt an automatic handoff was last tried after: once each. */
+  private autoHandoffFor: number | undefined
   /** Keep-warm requests since the last prompt, for that prompt's row. */
   private warmed: KeepWarmSum | undefined
   private pendingTranscript: string | undefined
@@ -118,6 +136,25 @@ export class Recorder {
   /** The log folder, once the session has started. */
   get logDir(): string | undefined {
     return this.context?.logbook.dir
+  }
+
+  /** Writes keep-warm and the automatic handoff as they stand where the viewer page reads them. */
+  async writeSettings(): Promise<void> {
+    const logbook = this.context?.logbook
+
+    await logbook?.enqueue('write the settings', () => logbook.writeIfChanged(`${logbook.dir}/${SETTINGS_FILE}`, settingsScript(this.config)))
+  }
+
+  /** What the viewer page asked for through its switches: nothing where it wrote no file. */
+  async readRequest(): Promise<SettingsRequest> {
+    if (this.context === undefined) {
+      return {}
+    }
+
+    const { ports, logbook } = this.context
+    const path = `${logbook.dir}/${REQUEST_FILE}`
+
+    return (await ports.fs.exists(path)) ? parseRequest(await ports.fs.readText(path)) : {}
   }
 
   /**
@@ -254,6 +291,8 @@ export class Recorder {
 
       turn.keepWarm = this.warmed
       this.warmed = undefined
+      turn.handoffUsd = this.handoffUsd
+      this.handoffUsd = 0
 
       // Sent after the cache's own lifetime had run out, and it still read
       // the cache: keep-warm requests held it.
@@ -288,13 +327,21 @@ export class Recorder {
   /**
    * Each second between prompts: when the cache is about to lapse and the
    * limit allows, send the main loop's last request again with one short
-   * question, which reads the cache and renews it. Never for a subagent's
-   * cache, never while a turn runs, never where nobody is looking.
+   * question, which reads the cache and renews it. With no renewal left (or
+   * keep-warm off), the same moment is the last cheap one for a handoff.
+   * Never for a subagent's cache, never while a turn runs, never where
+   * nobody is looking.
    */
   async keepWarm(now: number, cache: CacheClock): Promise<void> {
     const limit = this.config.keepWarm
 
-    if (this.context === undefined || this.isWarming || this.turn !== undefined || !isWarmDue(now, cache, limit)) {
+    if (this.context === undefined || this.isWarming || this.turn !== undefined || !isLapsing(now, cache)) {
+      return
+    }
+
+    const isRenewal = isWarmDue(now, cache, limit)
+
+    if (!isRenewal && !this.config.autoHandoff) {
       return
     }
 
@@ -308,6 +355,14 @@ export class Recorder {
         return
       }
 
+      // No renewal is left and the cache is about to lapse for good: the
+      // last chance to write a handoff while reading it is still cheap.
+      if (!isRenewal) {
+        await this.autoHandoff(now, cache)
+
+        return
+      }
+
       const sentAt = await ports.now()
       const result = await ports.fork(WARM_PROMPT)
       const usage = 'usage' in result ? result.usage : undefined
@@ -315,12 +370,8 @@ export class Recorder {
       const outcome = warmOutcome(cache.cachedTokens, tokens)
       const model = await ports.session.model()
       const costUsd = tokens === undefined ? 0 : total(costParts(tokens, model))
-      const wroteCache = (tokens?.cacheCreationTokens ?? 0) >= MIN_CACHE_LOST
-
       // A prompt sent meanwhile has set the clock itself: leave it alone.
-      await ports.state.cache.set(current =>
-        current.expiresAt === cache.expiresAt ? warmedClock(current, outcome, sentAt, limit, wroteCache) : current,
-      )
+      await ports.state.cache.set(current => (current.expiresAt === cache.expiresAt ? warmedClock(current, outcome, sentAt, limit) : current))
 
       if (tokens !== undefined && contextOf(tokens) > 0) {
         const sum = this.warmed ?? { requests: 0, cacheReadTokens: 0, costUsd: 0 }
@@ -488,6 +539,7 @@ export class Recorder {
       idleBeforeMs: turn.idleBeforeMs,
       keepWarm: turn.keepWarm,
       cacheKeptTokens: turn.cacheKept,
+      handoffUsd: turn.handoffUsd,
       transcriptRequests: priced.filter(step => step.isInTranscript).length,
       subagents,
       engine: {
@@ -588,6 +640,134 @@ export class Recorder {
       this.hasCompacted = false
       await this.snapshot(promptNo)
     }
+
+    // 9. Once a session, where no band can say it: a new chat is likely cheaper.
+    if (!this.hasSuggested && !(await ports.session.hasBand()) && (await ports.session.isAttended())) {
+      const advice = adviceFor(await this.facts(await ports.now()))
+
+      if (advice?.isSuggested === true) {
+        this.hasSuggested = true
+        ports.toast(
+          `A new chat is likely cheaper from here: every request re-reads ${tokensShort(advice.contextTokens)}, ` +
+            `a new chat starts at about ${tokensShort(advice.freshTokens)}. /token-anatomy handoff writes its first prompt.`,
+        )
+      }
+    }
+  }
+
+  /** What the advice rests on, as the session stands. */
+  private async facts(now: number): Promise<Parameters<typeof adviceFor>[0]> {
+    if (this.context === undefined) {
+      throw new Error('the session has not started')
+    }
+
+    const { state } = this.context.ports
+
+    return {
+      rows: await state.rows.get(),
+      preloaded: await state.preloaded.get(),
+      cache: await state.cache.get(),
+      handoff: await state.handoff.get(),
+      promptNo: await state.promptNo.get(),
+      now,
+    }
+  }
+
+  /**
+   * Writes a handoff just before the cache lapses for good, once after each
+   * prompt, and only when a new chat would clearly be the cheaper way back.
+   */
+  private async autoHandoff(now: number, cache: CacheClock): Promise<void> {
+    if (this.context === undefined || !this.config.autoHandoff) {
+      return
+    }
+
+    const facts = await this.facts(now)
+
+    if (this.autoHandoffFor === facts.promptNo || isFresh(facts.handoff, facts.promptNo)) {
+      return
+    }
+
+    this.autoHandoffFor = facts.promptNo
+
+    if (isHandoffWorthIt({ ...facts, cache })) {
+      await this.writeHandoff(true)
+    }
+  }
+
+  /**
+   * The handoff prompt for a new chat: the saved one while no prompt has
+   * been answered since, else one request over the conversation writes it.
+   */
+  async handoff(): Promise<HandoffResult> {
+    if (this.context === undefined) {
+      return { isWritten: false, reason: 'the session is still starting' }
+    }
+
+    if (this.isWarming) {
+      return { isWritten: false, reason: 'one is being written already' }
+    }
+
+    this.isWarming = true
+
+    try {
+      return await this.writeHandoff(false)
+    } finally {
+      this.isWarming = false
+    }
+  }
+
+  private async writeHandoff(isAuto: boolean): Promise<HandoffResult> {
+    if (this.context === undefined) {
+      return { isWritten: false, reason: 'the session is still starting' }
+    }
+
+    const { ports, logbook } = this.context
+    const promptNo = await ports.state.promptNo.get()
+    const saved = await ports.state.handoff.get()
+
+    if (isFresh(saved, promptNo)) {
+      const text = await ports.fs.readText(saved.path).catch(() => '')
+
+      if (text !== '') {
+        return { isWritten: true, path: saved.path, text, tokens: saved.tokens, costUsd: 0, isReused: true }
+      }
+    }
+
+    const cache = await ports.state.cache.get()
+    const sentAt = await ports.now()
+    const result = await ports.fork(HANDOFF_PROMPT)
+    const tokens = 'usage' in result ? tokensOf(result.usage) : noTokens()
+    const model = await ports.session.model()
+    const costUsd = total(costParts(tokens, model))
+    const text = result.isAnswered ? result.text.trim() : ''
+    this.handoffUsd += costUsd
+
+    // It read what was cached, which renews it. (What it had to write again
+    // does not last, so a request that missed leaves the clock alone.)
+    if (warmOutcome(cache.cachedTokens, tokens) === 'extended') {
+      await ports.state.cache.set(current => (current.expiresAt === cache.expiresAt ? readClock(current, sentAt) : current))
+    }
+
+    const sessionId = await ports.session.id()
+
+    if (contextOf(tokens) > 0) {
+      const row = buildHandoffRow({ at: iso(sentAt), promptNo, model, isAuto, handoffTokens: textTokens(text), tokens, costUsd })
+      void logbook.enqueue('write a handoff request', () => logbook.append(sessionId, [row]))
+    }
+
+    if (!result.isAnswered || text === '') {
+      return {
+        isWritten: false,
+        reason: result.isAnswered ? failureText('empty-reply') : failureText(result.reason, 'status' in result ? result.status : undefined),
+      }
+    }
+
+    const path = handoffPath(logbook.dir, sessionId)
+    await ports.fs.write(path, `${text}\n`)
+    await ports.state.handoff.set(() => ({ promptNo, path, tokens: textTokens(text), at: sentAt, isAuto }))
+
+    return { isWritten: true, path, text, tokens: textTokens(text), costUsd, isReused: false }
   }
 
   private async snapshot(promptNo: number): Promise<void> {
@@ -646,6 +826,8 @@ export class Recorder {
     this.lastRequestEndAt = undefined
     this.lastRequestAt = undefined
     this.warmed = undefined
+    this.handoffUsd = 0
+    this.autoHandoffFor = undefined
     this.hasCompacted = false
 
     if (this.context === undefined) {
@@ -658,6 +840,7 @@ export class Recorder {
     await ports.state.promptNo.set(() => 0)
     await ports.state.cache.set(() => initialCache)
     await ports.state.preloaded.set(() => null)
+    await ports.state.handoff.set(() => null)
   }
 
   /** Finds `<id>.jsonl` under `<claudeDir>/projects`, for a session the mod met mid-way. */

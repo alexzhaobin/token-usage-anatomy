@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
 
-import { buildKeepWarmRow, buildPromptRow, labelOf, preloadedOf } from '../hooks/rows'
+import { buildHandoffRow, buildKeepWarmRow, buildPromptRow, labelOf, preloadedOf } from '../hooks/rows'
 import { MIN_CACHE_LOST, cacheLostOf, priceStep } from '../hooks/steps'
 import type { Step } from '../hooks/steps'
 import { Agents, subagentPath, summarise } from '../hooks/subagents'
@@ -127,6 +127,30 @@ describe('buildKeepWarmRow', () => {
 
     expect(row).toMatchObject({ kind: 'keepwarm', outcome: 'extended', extend: 1, limit: 2, cacheReadTokens: 100_000, estCostUsd: 0.0101 })
     expect('reason' in row).toBe(false)
+  })
+})
+
+describe('buildHandoffRow', () => {
+  test('what the request took and how long the prompt is, never the prompt', () => {
+    const row = buildHandoffRow({
+      at: '2026-11-05T00:00:00.000Z',
+      promptNo: 3,
+      model: 'claude-sonnet-5-5',
+      isAuto: true,
+      handoffTokens: 800,
+      tokens: { inputTokens: 200, outputTokens: 1_500, cacheReadTokens: 100_000, cacheCreationTokens: 0 },
+      costUsd: 0.0254,
+    })
+
+    expect(row).toMatchObject({ kind: 'handoff', isAuto: true, handoffTokens: 800, cacheReadTokens: 100_000, outputTokens: 1_500, estCostUsd: 0.0254 })
+    expect(Object.keys(row)).not.toContain('text')
+  })
+
+  test('its price is counted beside the next prompt, never as unattributed', () => {
+    const built = buildPromptRow({ ...base, steps: [priceStep(step(), undefined)], handoffUsd: 0.0254, engine: { deltaUsd: 0.0374 } })
+
+    expect(built.unattributedUsd).toBe(0)
+    expect(built.row.handoffCostUsd).toBe(0.0254)
   })
 })
 

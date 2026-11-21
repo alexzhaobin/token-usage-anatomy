@@ -26,24 +26,34 @@ export const warmLeadMs = (ttlMs: number): number => Math.min(60_000, Math.round
 export const WARM_MARGIN_MS = 5_000
 
 /**
- * Whether to send a keep-warm request now: the cache holds something, its
- * lifetime is known and not guessed, it lapses within the lead time but
- * not within the margin, and the limit of requests since the last prompt
- * is not reached.
+ * The cache is about to lapse and a request sent now would still read it:
+ * it holds something, its lifetime is known and not guessed, and it lapses
+ * within the lead time but not within the margin.
  */
-export function isWarmDue(now: number, cache: CacheClock, limit: number): boolean {
-  if (
-    cache.expiresAt === null ||
-    cache.isTtlKnown !== true ||
-    (cache.extends ?? 0) >= limit ||
-    (cache.cachedTokens ?? 0) < MIN_CACHE_LOST
-  ) {
+export function isLapsing(now: number, cache: CacheClock): boolean {
+  if (cache.expiresAt === null || cache.isTtlKnown !== true || (cache.cachedTokens ?? 0) < MIN_CACHE_LOST) {
     return false
   }
 
   const remaining = cache.expiresAt - now
 
   return remaining >= WARM_MARGIN_MS && remaining <= warmLeadMs(cache.ttlMs)
+}
+
+/**
+ * Whether to send a keep-warm request now: the cache is about to lapse and
+ * the limit of requests since the last prompt is not reached.
+ */
+export function isWarmDue(now: number, cache: CacheClock, limit: number): boolean {
+  return (cache.extends ?? 0) < limit && isLapsing(now, cache)
+}
+
+/**
+ * The cache clock after any other request that read the cache (a handoff):
+ * another lifetime from when it was sent, the renewals' count untouched.
+ */
+export function readClock(cache: CacheClock, sentAt: number): CacheClock {
+  return { ...cache, expiresAt: sentAt + cache.ttlMs, now: sentAt, keptFrom: cache.keptFrom ?? cache.expiresAt ?? sentAt }
 }
 
 /**
@@ -63,7 +73,7 @@ export function warmOutcome(cachedTokens: number | undefined, tokens: Tokens | u
 }
 
 /** The cache clock after a keep-warm request sent at `sentAt`. */
-export function warmedClock(cache: CacheClock, outcome: WarmOutcome, sentAt: number, limit: number, wroteCache: boolean): CacheClock {
+export function warmedClock(cache: CacheClock, outcome: WarmOutcome, sentAt: number, limit: number): CacheClock {
   const used = cache.extends ?? 0
 
   if (outcome === 'extended') {
@@ -71,8 +81,11 @@ export function warmedClock(cache: CacheClock, outcome: WarmOutcome, sentAt: num
   }
 
   if (outcome === 'missed') {
-    // Too late, or the context changed. What it wrote is warm again, but no more are sent.
-    return { ...cache, ...(wroteCache ? { expiresAt: sentAt + cache.ttlMs, now: sentAt } : {}), extends: limit }
+    // Too late, or the context changed. What such a request writes again
+    // does not last (measured: gone 20 minutes later), so what the cache
+    // holds is no longer known: no countdown, and nothing more is sent
+    // until the next prompt.
+    return { ...cache, expiresAt: null, extends: limit, keptFrom: undefined }
   }
 
   return { ...cache, extends: used + 1 }

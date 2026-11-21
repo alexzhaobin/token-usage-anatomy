@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import { FIVE_MINUTES, ONE_HOUR } from '../hooks/state'
-import { WARM_MARGIN_MS, WARM_PROMPT, isWarmDue, warmLeadMs, warmOutcome, warmedClock } from '../hooks/warm'
+import { WARM_MARGIN_MS, WARM_PROMPT, isLapsing, isWarmDue, readClock, warmLeadMs, warmOutcome, warmedClock } from '../hooks/warm'
 import type { CacheClock } from '../types'
 
 const NOW = 10_000_000
@@ -67,21 +67,29 @@ describe('warmedClock', () => {
   const sentAt = NOW + 5_000
 
   test('an extension starts another lifetime and remembers when the cache would have gone cold', () => {
-    const once = warmedClock(cache(40_000), 'extended', sentAt, 2, false)
+    const once = warmedClock(cache(40_000), 'extended', sentAt, 2)
 
     expect(once).toMatchObject({ expiresAt: sentAt + ONE_HOUR, extends: 1, keptFrom: NOW + 40_000 })
     // A second one keeps the first lapse time.
-    expect(warmedClock(once, 'extended', sentAt + ONE_HOUR, 2, false)).toMatchObject({ extends: 2, keptFrom: NOW + 40_000 })
+    expect(warmedClock(once, 'extended', sentAt + ONE_HOUR, 2)).toMatchObject({ extends: 2, keptFrom: NOW + 40_000 })
   })
 
-  test('a miss ends the renewals; what it wrote is warm again', () => {
-    expect(warmedClock(cache(40_000), 'missed', sentAt, 2, true)).toMatchObject({ expiresAt: sentAt + ONE_HOUR, extends: 2 })
-    expect(warmedClock(cache(40_000), 'missed', sentAt, 2, false)).toMatchObject({ expiresAt: NOW + 40_000, extends: 2 })
-    expect(warmedClock(cache(40_000), 'missed', sentAt, 2, true).keptFrom).toBeUndefined()
+  test('a miss ends the renewals, and the countdown: what the cache holds is no longer known', () => {
+    const missed = warmedClock(cache(40_000, { extends: 1, keptFrom: NOW }), 'missed', sentAt, 2)
+
+    expect(missed).toMatchObject({ expiresAt: null, extends: 2 })
+    expect(missed.keptFrom).toBeUndefined()
+    expect(isLapsing(sentAt, missed)).toBe(false)
   })
 
   test('a failure is counted and leaves the clock where it was', () => {
-    expect(warmedClock(cache(40_000), 'failed', sentAt, 2, false)).toMatchObject({ expiresAt: NOW + 40_000, extends: 1 })
+    expect(warmedClock(cache(40_000), 'failed', sentAt, 2)).toMatchObject({ expiresAt: NOW + 40_000, extends: 1 })
+  })
+})
+
+describe('readClock', () => {
+  test('any other request that read the cache renews it, the renewals\' count untouched', () => {
+    expect(readClock(cache(40_000, { extends: 2 }), NOW + 5_000)).toMatchObject({ expiresAt: NOW + 5_000 + ONE_HOUR, extends: 2, keptFrom: NOW + 40_000 })
   })
 })
 

@@ -7,16 +7,21 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 ### Added
 
 - Keeping the cache warm, off until you turn it on: just before the prompt cache lapses, the mod has Claude Code send one small request that reads it, which renews it for another lifetime, so the next prompt does not write the whole context again. The new `keepWarm` setting takes 0 (off, the default) to 12. Only for the main conversation, never for a subagent, never while a prompt runs, never in a session nobody is looking at, never after `/model` or a compaction, and never once the cache has already lapsed.
-- Three ways to turn it on: an offer in the chart with Turn on and No thanks buttons (a no is remembered), `/token-anatomy keepwarm [on|off|0-12]`, or the setting. While it is off, the first pause in a session that costs a rewrite gets a short notice naming the command.
+- Three ways to turn it on: an offer in the chart with Turn on and No thanks buttons (after a no it asks again a day later), `/token-anatomy keepwarm [on|off|0-12]`, or the setting. The command and the offer change the setting where `/config` lists it, and otherwise keep the choice in the plugin's store for every later session. While it is off, the first pause in a session that costs a rewrite gets a short notice naming the command.
 - The countdown shows the renewals (`cache warm 58:12 · renewed 1 of 2`), and a green ✓ under a bar marks a prompt that read a cache the renewals had kept.
 - Log: a `keepwarm` row for every renewal, with its tokens, price and outcome (`extended`, `missed` or `failed`). Prompt rows gain `keepWarmRequests`, `keepWarmCacheReadTokens`, `keepWarmCostUsd` and `cacheKeptTokens`. The renewals' price is taken out of "unattributed".
 - Viewer: a finding for what the renewals took and what they spared.
+- Carry on, or start a new chat: the chart says when a new chat would clearly cost less than carrying on (a payback within two prompts, a context at least 30k tokens smaller), worked out from the context, what is preloaded, the requests a prompt takes, the cache and the model's prices. Where no chart is drawn, it is a notice, once a session.
+- `/token-anatomy handoff`, and a button beside the hint: one request over the conversation writes the first prompt of a new chat (600 words at most), which is copied to the clipboard and saved as `handoffs/<session>.md` in the log folder. Asked again before the next prompt, it hands over the saved one.
+- An automatic handoff, off until you turn it on: one request in the cache's last minute writes the handoff, when a new chat would start at least 30k tokens smaller. That is the end of the cache's first lifetime, or with keep-warm on, once the renewals are used up. Turned on by the new `autoHandoff` setting, by an offer in the chart with Turn on and No thanks (made where it would pay, while the keep-warm offer is not showing, and again a day after a no), or by `/token-anatomy autohandoff [on|off]`.
+- Log: a `handoff` row for every handoff request, with its tokens and price and the prompt's length, never its text. Prompt rows gain `handoffCostUsd`. Viewer: a finding for the handoffs written.
+- Viewer: a Settings button in the header opens a panel that shows whether keep-warm and the automatic handoff are on, each with a switch. A switch writes `settings-request.json` in the log folder (Chrome and Edge, after you give the page its folder once); every open session takes the request within a few seconds, says so in a notice, and writes the outcome to the new `settings.js`. In other browsers the switch copies the command to run.
 
 ### Changed
 
 - The cache countdown runs from when the last request was sent, not from when its answer ended: the cache's lifetime starts when it is read, so after a long answer the old countdown ran late.
 - After a compaction the countdown is hidden until the next request, since what the cache held no longer starts the conversation.
-- The README no longer says the mod never sends anything: once you turn keep-warm on, it causes that one request, through Claude Code's own connection to the session's model. Nothing goes anywhere else.
+- The README no longer says the mod never sends anything: it sends the handoff request when you ask for a handoff and, once you turn them on, the keep-warm request and the automatic handoff, all through Claude Code's own connection to the session's model. Nothing goes anywhere else, and out of the box nothing is sent at all.
 
 ## [0.2.0] - 2026-11-21
 

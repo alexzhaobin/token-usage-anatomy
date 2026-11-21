@@ -19,6 +19,12 @@
       "min": 0,
       "max": 12
     },
+    "autoHandoff": {
+      "type": "boolean",
+      "title": "Write a handoff before the cache lapses",
+      "description": "Just before the prompt cache lapses for good, write a handoff prompt for a new chat with one request, when a new chat would start much smaller",
+      "default": false
+    },
     "recordRequests": {
       "type": "boolean",
       "title": "Record every model request",

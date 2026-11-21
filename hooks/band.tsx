@@ -7,6 +7,8 @@
 
 import type { BoxProps, ButtonProps, ElementConstructor, LinkProps, RenderElement, TextProps } from 'claude-code'
 
+import { adviceLine } from './advice'
+import type { Advice } from './advice'
 import { countdown, money, percent, tokensShort } from './format'
 import type { CostRow, Preloaded } from '../types'
 
@@ -222,6 +224,10 @@ export type BandView = {
   viewer?: { href: string; path: string }
   /** Keep-warm is off and the person has not said no: offer it, with this many renewals. */
   offer?: { count: number }
+  /** A new chat would clearly cost less than carrying on: say so, with a button for the handoff. */
+  advice?: Advice
+  /** The automatic handoff is off, would pay here, and the person has not said no: offer it. */
+  autoOffer?: boolean
 }
 
 export type BandActions = {
@@ -230,17 +236,33 @@ export type BandActions = {
   setUnit: (unit: Unit) => void
   enableKeepWarm: () => void
   declineKeepWarm: () => void
+  /** Writes the handoff prompt, or copies the saved one. */
+  handoff: () => void
+  enableAutoHandoff: () => void
+  declineAutoHandoff: () => void
+}
+
+/** The cells the handoff button takes beside the hint. */
+const ADVICE_BUTTON = 18
+
+/** The offer to write a handoff before the cache lapses, shortened where it would take more than two rows. */
+export function autoOfferLine(columns: number): string {
+  const full =
+    'Write a handoff prompt for a new chat just before the cache lapses? One request each time, and only when a new chat would start much smaller, so a long break leaves you a cheap way back.'
+  const short = 'Write a handoff prompt for a new chat just before the cache lapses? One request each time.'
+
+  return full.length + OFFER_BUTTONS <= columns * 2 ? full : short
 }
 
 /** The cells the offer's two buttons take beside its sentence. */
 const OFFER_BUTTONS = 26
 
-/** The offer to keep the cache warm, shortened where the full sentence does not fit. */
+/** The offer to keep the cache warm, shortened where the full sentence would take more than two rows. */
 export function offerLine(count: number, columns: number): string {
   const full = `Keep the cache warm while you are away? Up to ${count} small requests after your last prompt, each a cache read, so coming back does not write the context again.`
   const short = `Keep the cache warm while you are away? Up to ${count} small requests after your last prompt.`
 
-  return full.length + OFFER_BUTTONS <= columns ? full : short
+  return full.length + OFFER_BUTTONS <= columns * 2 ? full : short
 }
 
 /** The other two views' buttons, keyed by view. */
@@ -375,6 +397,8 @@ export function drawBand(
   const legendText = legend.map(segment => `■ ${segment.label}  `).join('') + `list prices of ${view.pricesAsOf}`
   const linkIntro = view.columns >= 70 ? 'Every prompt, request, context and tool in detail: ' : 'Details: '
   const offerText = view.offer === undefined ? undefined : offerLine(view.offer.count, view.columns)
+  const autoOfferText = view.autoOffer === true ? autoOfferLine(view.columns) : undefined
+  const adviceText = view.advice === undefined ? undefined : adviceLine(view.advice, view.columns, ADVICE_BUTTON)
   const rowsBeside =
     titleRows +
     (preloaded === undefined ? 0 : rowsFor(preloaded.length, view.columns)) +
@@ -383,7 +407,9 @@ export function drawBand(
     (hasCacheRow ? 1 : 0) +
     (hasOver ? 1 : 0) +
     (contextText === undefined ? 0 : rowsFor(contextText.length, view.columns)) +
+    (adviceText === undefined ? 0 : rowsFor(adviceText.length + ADVICE_BUTTON, view.columns)) +
     (offerText === undefined ? 0 : rowsFor(offerText.length + OFFER_BUTTONS, view.columns)) +
+    (autoOfferText === undefined ? 0 : rowsFor(autoOfferText.length + OFFER_BUTTONS, view.columns)) +
     rowsFor(legendText.length, view.columns) +
     (view.viewer === undefined ? 0 : 1)
   const height = Math.min(MAX_BAR_ROWS, view.maxRows - rowsBeside)
@@ -498,12 +524,26 @@ export function drawBand(
         </Text>
       ) : null}
       {contextText === undefined ? null : <Text dimColor>{contextText}</Text>}
+      {adviceText === undefined || view.advice === undefined ? null : (
+        <Box flexDirection="row" flexWrap="wrap">
+          <Text>{adviceText} </Text>
+          <Button key="handoff" label={view.advice.hasHandoff ? 'Copy handoff' : 'Write handoff'} onPress={actions.handoff} />
+        </Box>
+      )}
       {offerText === undefined ? null : (
         <Box flexDirection="row" flexWrap="wrap">
           <Text>{offerText} </Text>
           <Button key="keepwarm-on" label="Turn on" onPress={actions.enableKeepWarm} />
           <Text> </Text>
           <Button key="keepwarm-no" label="No thanks" onPress={actions.declineKeepWarm} />
+        </Box>
+      )}
+      {autoOfferText === undefined ? null : (
+        <Box flexDirection="row" flexWrap="wrap">
+          <Text>{autoOfferText} </Text>
+          <Button key="autohandoff-on" label="Turn on" onPress={actions.enableAutoHandoff} />
+          <Text> </Text>
+          <Button key="autohandoff-no" label="No thanks" onPress={actions.declineAutoHandoff} />
         </Box>
       )}
       <Box flexDirection="row" flexWrap="wrap">

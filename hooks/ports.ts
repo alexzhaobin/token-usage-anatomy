@@ -8,7 +8,7 @@
 
 import type { AgentInfo, FsEntry, FsStat, ModelForkResult, ProcessRunInit, ProcessRunResult, SessionUsage } from 'claude-code'
 
-import type { CacheClock, CostRow, Preloaded } from '../types'
+import type { CacheClock, CostRow, Handoff, Preloaded } from '../types'
 
 /** One session value: read it, or change it from what it is now. */
 export type Cell<T> = {
@@ -25,6 +25,7 @@ export type StateCells = {
   cache: Cell<CacheClock>
   preloaded: Cell<Preloaded | null>
   offer: Cell<'open' | 'closed'>
+  handoff: Cell<Handoff | null>
 }
 
 export type Ports = {
@@ -60,6 +61,8 @@ export type Ports = {
     breakdown: () => Promise<SessionUsage>
     /** A person can see the session: it draws on a surface (false in a `-p` run). */
     isAttended: () => Promise<boolean>
+    /** A surface draws the band above the prompt (the terminal, the desktop app). */
+    hasBand: () => Promise<boolean>
   }
   /**
    * One request over the session's own conversation with `prompt` after it,

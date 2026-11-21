@@ -10,14 +10,19 @@
 import { atom, read, update } from 'claude-code'
 import type { PluginOptions, Register } from 'claude-code'
 
+import { adviceFor, isFresh, isHandoffWorthIt } from './advice'
+import type { Advice } from './advice'
 import { drawBand, viewerHref } from './band'
 import type { BandActions, BandView, CacheLeft } from './band'
+import { money, tokensShort } from './format'
+import { handoffPath } from './handoff'
 import { hostFrom } from './io'
 import type { Ports } from './ports'
 import { PRICES } from './prices'
 import { Recorder } from './recorder'
-import type { Config } from './recorder'
-import { DEFAULT_KEEP_WARM, KEEP_WARM_ON, MAX_KEEP_WARM, initialCache } from './state'
+import type { Config, HandoffResult } from './recorder'
+import { REQUEST_EVERY_MS } from './request'
+import { DEFAULT_KEEP_WARM, KEEP_WARM_ON, MAX_KEEP_WARM, OFFER_AGAIN_MS, initialCache } from './state'
 import type { CharCounts } from './steps'
 import type { CacheClock } from '../types'
 import {
@@ -44,11 +49,36 @@ const isHiddenAtom = atom({ plugin: 'token-usage-anatomy', key: 'isHidden' } as 
 const isLightAtom = atom({ plugin: 'token-usage-anatomy', key: 'isLight' } as const, false)
 const unitAtom = atom({ plugin: 'token-usage-anatomy', key: 'unit' } as const, 'tokens')
 const offerAtom = atom({ plugin: 'token-usage-anatomy', key: 'offer' } as const, 'open')
+const autoOfferAtom = atom({ plugin: 'token-usage-anatomy', key: 'autoOffer' } as const, 'open')
+const handoffAtom = atom({ plugin: 'token-usage-anatomy', key: 'handoff' } as const, null, { shape: 'handoff-1' })
 
 /** The pane that holds the chart where a surface draws no band (VS Code, mobile). */
 const PANE_ID = 'token-anatomy'
 
-const USAGE = 'Usage: /token-anatomy [show|hide|open|keepwarm [on|off|0-12]]'
+const USAGE = 'Usage: /token-anatomy [show|hide|open|handoff|autohandoff [on|off]|keepwarm [on|off|0-12]]'
+
+const autoHandoffStatus = (isOn: boolean): string =>
+  isOn
+    ? 'Automatic handoff is on: just before the prompt cache lapses for good, one request writes a handoff prompt for a new chat, when a new chat would start much smaller. /token-anatomy autohandoff off turns it off.'
+    : 'Automatic handoff is off. /token-anatomy autohandoff on writes a handoff prompt for a new chat just before the prompt cache lapses for good, with one request, when a new chat would start much smaller.'
+
+/** The hint is drawn only when the saving is clear. */
+const suggested = (advice: Advice | undefined): Advice | undefined => (advice?.isSuggested === true ? advice : undefined)
+
+/** What became of a handoff prompt, for the person. */
+function handoffText(result: HandoffResult, isCopied: boolean): string {
+  if (!result.isWritten) {
+    return `No handoff prompt was written: ${result.reason}.`
+  }
+
+  return (
+    `Handoff prompt ${result.isReused ? 'ready' : 'written'} (about ${tokensShort(result.tokens)} tokens` +
+    (result.costUsd > 0 ? `, ${money(result.costUsd)} at API list prices` : '') +
+    '). ' +
+    (isCopied ? 'It is on the clipboard: start a new chat and paste it. ' : 'Open the file, copy all of it and paste it into a new chat. ') +
+    `Saved at ${result.path}`
+  )
+}
 
 /** A whole number of keep-warm requests within the setting's range. */
 const keepWarmCount = (value: number): number => Math.min(MAX_KEEP_WARM, Math.max(0, Math.floor(value)))
@@ -64,6 +94,8 @@ function configOf(options: PluginOptions): Config {
     // On unless turned off.
     includePromptText: options.includePromptText !== false,
     logDir: typeof options.logDir === 'string' ? options.logDir.trim() : '',
+    // Off unless turned on, whatever keepWarm says.
+    autoHandoff: options.autoHandoff === true,
     keepWarm:
       typeof options.keepWarm === 'number' && Number.isFinite(options.keepWarm) ? keepWarmCount(options.keepWarm) : DEFAULT_KEEP_WARM,
   }
@@ -104,13 +136,42 @@ export const register: Register = (on, options) => {
   let refreshTheme: (() => Promise<void>) | undefined
   /** `auto` and custom themes can change under us: read again after each prompt. */
   let isThemeLive = false
+  /** What the keepWarm setting itself says, whatever the store adds to it. */
+  const settingKeepWarm = config.keepWarm
   /**
-   * Changes the keepWarm setting as the /config menu would, and closes the
-   * offer; answers why not when it could not. Set once the session has started.
+   * Turns keep-warm on or off and closes the offer: through the keepWarm
+   * setting where /config lists it, else in the plugin's own store, which
+   * every later session reads. Answers why not when it could not. Set once
+   * the session has started.
    */
   let setKeepWarm: ((count: number) => Promise<string | undefined>) | undefined
   /** A no to the offer, kept between sessions. */
   let declineKeepWarm: (() => Promise<void>) | undefined
+  /** What the autoHandoff setting itself says, whatever the store adds to it. */
+  const settingAutoHandoff = config.autoHandoff
+  /** The same two for the automatic handoff. */
+  let setAutoHandoff: ((isOn: boolean) => Promise<string | undefined>) | undefined
+  let declineAutoHandoff: (() => Promise<void>) | undefined
+  /**
+   * When each offer is made again: a day after its last answer, 0 for one
+   * that is open. From the store, so an answer in one session counts in all.
+   */
+  const offerDueAt = { keepWarm: 0, autoHandoff: 0 }
+  /** Reads the two answers' times again and opens or closes each offer. */
+  let refreshOffers: (() => Promise<void>) | undefined
+  /**
+   * The viewer page's switches: the time of the last request each setting
+   * took from the page's file, and of the last look at it.
+   */
+  const requestSeen = { keepWarm: 0, autoHandoff: 0, checkedAt: 0 }
+  /** Takes what the page asked for since, if anything. */
+  let applyRequest: (() => Promise<void>) | undefined
+  /**
+   * Gets the handoff prompt (the saved one, or one request writes it),
+   * copies it to the clipboard and answers what happened; with `announce`
+   * it says so in a notice too, for a caller that did not wait.
+   */
+  let startHandoff: ((announce: boolean) => Promise<string>) | undefined
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -140,6 +201,7 @@ export const register: Register = (on, options) => {
           usage: () => $.session.usage(),
           breakdown: () => $.session.usage({ breakdown: 'summary' }),
           isAttended: async () => (await $.session.surfaces()).length > 0,
+          hasBand: async () => (await $.session.surfaces()).some(surface => surface === 'terminal' || surface === 'desktop'),
         },
         fork: prompt => $.model.fork({ prompt }),
         agents: () => $.agent.list(),
@@ -172,6 +234,10 @@ export const register: Register = (on, options) => {
             get: () => read($, offerAtom),
             set: async change => void (await update($, offerAtom, change)),
           },
+          handoff: {
+            get: () => read($, handoffAtom),
+            set: async change => void (await update($, handoffAtom, change)),
+          },
         },
       }
       const host = hostFrom({
@@ -184,44 +250,189 @@ export const register: Register = (on, options) => {
 
       void recorder.start(ports, host, e.isInteractive).catch(error => $.ui.log(failed('start', error), { to: 'debug' }))
 
-      // The offer to keep the cache warm is made until it is answered, once
-      // for every session: a yes is the setting, a no is kept in the store.
+      // Each offer is made until it is answered, and again a day after the
+      // answer while what it offers is still off. The time of the answer is
+      // kept in the store.
+      const dueAt = (answeredAt: unknown, now: number): number => {
+        const due = typeof answeredAt === 'number' && Number.isFinite(answeredAt) ? answeredAt + OFFER_AGAIN_MS : 0
+
+        return due > now ? due : 0
+      }
+      const closeKeepWarmOffer = async (): Promise<void> => {
+        const now = await $.clock.now()
+        await $.store.set('keepWarmOfferAt', now)
+        offerDueAt.keepWarm = now + OFFER_AGAIN_MS
+        await update($, offerAtom, () => 'closed')
+      }
+      const closeAutoOffer = async (): Promise<void> => {
+        const now = await $.clock.now()
+        await $.store.set('autoHandoffOfferAt', now)
+        offerDueAt.autoHandoff = now + OFFER_AGAIN_MS
+        await update($, autoOfferAtom, () => 'closed')
+      }
+      refreshOffers = async () => {
+        const now = await $.clock.now()
+        offerDueAt.keepWarm = dueAt(await $.store.get('keepWarmOfferAt'), now)
+        offerDueAt.autoHandoff = dueAt(await $.store.get('autoHandoffOfferAt'), now)
+        const offer = offerDueAt.keepWarm === 0 ? 'open' : 'closed'
+        const autoOffer = offerDueAt.autoHandoff === 0 ? 'open' : 'closed'
+
+        if ((await read($, offerAtom)) !== offer) {
+          await update($, offerAtom, () => offer)
+        }
+
+        if ((await read($, autoOfferAtom)) !== autoOffer) {
+          await update($, autoOfferAtom, () => autoOffer)
+        }
+      }
+
       setKeepWarm = async count => {
-        const row = (await $.config.list()).find(item => item.key.startsWith('token-usage-anatomy') && item.key.endsWith('.keepWarm'))
+        const rows = await $.config.list().catch(() => [])
+        const row = rows.find(item => item.key.startsWith('token-usage-anatomy') && item.key.endsWith('.keepWarm'))
 
-        if (row === undefined) {
-          return 'the keepWarm setting is not in /config here; set it with /plugin'
-        }
+        if (row !== undefined) {
+          if (row.isLocked) {
+            return 'your organization manages this setting'
+          }
 
-        if (row.isLocked) {
-          return 'your organization manages this setting'
-        }
+          const result = await $.config.set({ key: row.key, value: count })
 
-        const result = await $.config.set({ key: row.key, value: count })
+          if (result.deny !== undefined) {
+            return result.deny
+          }
 
-        if (result.deny !== undefined) {
-          return result.deny
+          // The setting holds it now: the store has nothing to add.
+          await $.store.set('keepWarm', null)
+        } else {
+          // No row to change here (a session without the /config menu's
+          // plugin rows): the store carries the choice instead.
+          if (count === 0 && settingKeepWarm > 0) {
+            return 'it is turned on in the plugin\'s settings; set keepWarm to 0 there (/plugin)'
+          }
+
+          await $.store.set('keepWarm', count)
         }
 
         config.keepWarm = count
-        await $.store.set('keepWarmOffer', count > 0 ? 'accepted' : 'declined')
-        await update($, offerAtom, () => 'closed')
+        await closeKeepWarmOffer()
+        void recorder.writeSettings()
 
         return undefined
       }
-      declineKeepWarm = async () => {
-        await $.store.set('keepWarmOffer', 'declined')
-        await update($, offerAtom, () => 'closed')
+
+      // A choice the store carries applies where the setting itself is off.
+      const stored = await $.store.get('keepWarm')
+
+      if (settingKeepWarm === 0 && typeof stored === 'number' && Number.isFinite(stored)) {
+        config.keepWarm = keepWarmCount(stored)
+      }
+      declineKeepWarm = closeKeepWarmOffer
+
+      setAutoHandoff = async isOn => {
+        const rows = await $.config.list().catch(() => [])
+        const row = rows.find(item => item.key.startsWith('token-usage-anatomy') && item.key.endsWith('.autoHandoff'))
+
+        if (row !== undefined) {
+          if (row.isLocked) {
+            return 'your organization manages this setting'
+          }
+
+          const result = await $.config.set({ key: row.key, value: isOn })
+
+          if (result.deny !== undefined) {
+            return result.deny
+          }
+
+          await $.store.set('autoHandoff', null)
+        } else {
+          if (!isOn && settingAutoHandoff) {
+            return 'it is turned on in the plugin\'s settings; turn autoHandoff off there (/plugin)'
+          }
+
+          await $.store.set('autoHandoff', isOn)
+        }
+
+        config.autoHandoff = isOn
+        await closeAutoOffer()
+        void recorder.writeSettings()
+
+        return undefined
+      }
+      declineAutoHandoff = closeAutoOffer
+
+      if (!settingAutoHandoff && (await $.store.get('autoHandoff')) === true) {
+        config.autoHandoff = true
       }
 
-      if ((await $.store.get('keepWarmOffer')) !== undefined) {
-        await update($, offerAtom, () => 'closed')
+      // The viewer page's switches. The page cannot reach Claude Code, so it
+      // writes what was asked to a file in the log folder; every session
+      // takes a request once, by its time, and the store remembers the
+      // newest one taken so a later session does not take it again.
+      const takenAt = await $.store.get('settingsRequestAt')
+      let storedRequestAt = typeof takenAt === 'number' && Number.isFinite(takenAt) ? takenAt : 0
+      requestSeen.keepWarm = storedRequestAt
+      requestSeen.autoHandoff = storedRequestAt
+      applyRequest = async () => {
+        const request = await recorder.readRequest()
+
+        if (request.keepWarm !== undefined && request.keepWarm.at > requestSeen.keepWarm) {
+          requestSeen.keepWarm = request.keepWarm.at
+          const count = keepWarmCount(request.keepWarm.value)
+
+          if (count !== config.keepWarm) {
+            const refusal = await setKeepWarm?.(count)
+            $.ui.toast(
+              refusal === undefined
+                ? `Keep-warm turned ${count > 0 ? 'on' : 'off'} from the viewer page.`
+                : `Keep-warm was not changed from the viewer page: ${refusal}.`,
+              { timeoutMs: 12_000 },
+            )
+          }
+        }
+
+        if (request.autoHandoff !== undefined && request.autoHandoff.at > requestSeen.autoHandoff) {
+          requestSeen.autoHandoff = request.autoHandoff.at
+          const isOn = request.autoHandoff.value
+
+          if (isOn !== config.autoHandoff) {
+            const refusal = await setAutoHandoff?.(isOn)
+            $.ui.toast(
+              refusal === undefined
+                ? `Automatic handoff turned ${isOn ? 'on' : 'off'} from the viewer page.`
+                : `The automatic handoff was not changed from the viewer page: ${refusal}.`,
+              { timeoutMs: 12_000 },
+            )
+          }
+        }
+
+        const newest = Math.max(requestSeen.keepWarm, requestSeen.autoHandoff)
+
+        if (newest > storedRequestAt) {
+          storedRequestAt = newest
+          await $.store.set('settingsRequestAt', newest)
+        }
       }
+      await applyRequest().catch(error => $.ui.log(failed('read the viewer page\'s request', error), { to: 'debug' }))
+      void recorder.writeSettings()
+
+      startHandoff = async announce => {
+        const result = await recorder.handoff()
+        const copied = result.isWritten ? await $.ui.copy({ text: result.text }).catch(() => undefined) : undefined
+        const text = handoffText(result, copied?.isCopied === true)
+
+        if (announce) {
+          $.ui.toast(text, { timeoutMs: 20_000 })
+        }
+
+        return text
+      }
+
+      await refreshOffers()
 
       await $.command.register({
         name: 'token-anatomy',
-        description: 'Show or hide the token chart, print the link to the viewer page, or turn keep-warm on or off',
-        argumentHint: '[show|hide|open|keepwarm [on|off|0-12]]',
+        description: 'Show or hide the token chart, print the viewer link, write a handoff prompt for a new chat, or turn keep-warm or the automatic handoff on or off',
+        argumentHint: '[show|hide|open|handoff|autohandoff [on|off]|keepwarm [on|off|0-12]]',
         immediate: true,
       })
 
@@ -282,6 +493,23 @@ export const register: Register = (on, options) => {
           if (cache.expiresAt !== null && now <= cache.expiresAt + 1_000) {
             await update($, cacheAtom, value => ({ ...value, now }))
             await recorder.keepWarm(now, cache)
+          }
+
+          // What the viewer page's switches asked for since the last look.
+          if (now - requestSeen.checkedAt >= REQUEST_EVERY_MS) {
+            requestSeen.checkedAt = now
+            await applyRequest?.().catch(error => $.ui.log(failed('read the viewer page\'s request', error), { to: 'debug' }))
+          }
+
+          // A day after its answer, an offer is made again.
+          if (offerDueAt.keepWarm !== 0 && now >= offerDueAt.keepWarm) {
+            offerDueAt.keepWarm = 0
+            await update($, offerAtom, () => 'open')
+          }
+
+          if (offerDueAt.autoHandoff !== 0 && now >= offerDueAt.autoHandoff) {
+            offerDueAt.autoHandoff = 0
+            await update($, autoOfferAtom, () => 'open')
           }
         })().catch(error => $.ui.log(failed('keep the cache warm', error), { to: 'debug' }))
       })
@@ -422,6 +650,8 @@ export const register: Register = (on, options) => {
         recorder.agentEnded(e.agentId)
       } else {
         await recorder.turnComplete(e)
+        // An answer given in another session since counts here too.
+        void refreshOffers?.().catch(error => $.ui.log(failed('read the offers', error), { to: 'debug' }))
 
         if (isThemeLive) {
           void refreshTheme?.().catch(error => $.ui.log(failed('read the theme', error), { to: 'debug' }))
@@ -451,6 +681,46 @@ export const register: Register = (on, options) => {
           `Viewer: ${viewerHref(logDir, await $.session.id())}\n` +
           `Open it in a browser. It reads the logs in ${logDir} and needs no network.`,
       }
+    }
+
+    if (arg === 'handoff') {
+      if (startHandoff === undefined) {
+        return { text: 'The session is still starting; try again in a moment.' }
+      }
+
+      // A saved one takes no request: answer with it now.
+      if (isFresh(await read($, handoffAtom), await read($, promptNoAtom))) {
+        return { text: await startHandoff(false) }
+      }
+
+      // Writing one is a model request over the whole conversation: do not hold the command for it.
+      void startHandoff(true).catch(error => $.ui.log(failed('write a handoff', error), { to: 'debug' }))
+
+      return {
+        text:
+          'Writing a handoff prompt from this conversation, with one model request. A notice says when it is on the clipboard' +
+          (recorder.logDir === undefined ? '.' : `; it is saved at ${handoffPath(recorder.logDir, await $.session.id())}`),
+      }
+    }
+
+    if (arg === 'autohandoff' || arg.startsWith('autohandoff ')) {
+      const value = arg.slice('autohandoff'.length).trim()
+
+      if (value === '') {
+        return { text: autoHandoffStatus(config.autoHandoff) }
+      }
+
+      if (value !== 'on' && value !== 'off') {
+        return { text: USAGE }
+      }
+
+      if (setAutoHandoff === undefined) {
+        return { text: 'The session is still starting; try again in a moment.' }
+      }
+
+      const problem = await setAutoHandoff(value === 'on')
+
+      return { text: problem === undefined ? autoHandoffStatus(value === 'on') : `Automatic handoff was not changed: ${problem}.` }
     }
 
     if (arg === 'keepwarm' || arg.startsWith('keepwarm ')) {
@@ -521,14 +791,25 @@ export const register: Register = (on, options) => {
     const cache = await read($, cacheAtom)
     const now = Math.max(cache.now, await $.clock.now())
     const logDir = recorder.logDir
+    const isKeepWarmOffered = config.keepWarm === 0 && cache.isTtlKnown === true && (await read($, offerAtom)) === 'open'
+    const facts = {
+      rows: await read($, rowsAtom),
+      preloaded: await read($, preloadedAtom),
+      cache,
+      handoff: await read($, handoffAtom),
+      promptNo: await read($, promptNoAtom),
+      now,
+    }
     const view: BandView = {
       rows: await read($, rowsAtom),
       promptCount: await read($, promptNoAtom),
       unit: await read($, unitAtom),
       isLight: await read($, isLightAtom),
       cache: cacheLeft(cache, now, config.keepWarm),
-      offer:
-        config.keepWarm === 0 && cache.isTtlKnown === true && (await read($, offerAtom)) === 'open' ? { count: KEEP_WARM_ON } : undefined,
+      offer: isKeepWarmOffered ? { count: KEEP_WARM_ON } : undefined,
+      advice: suggested(adviceFor(facts)),
+      // One offer at a time: this one once keep-warm's is answered, and only where a handoff would pay.
+      autoOffer: !config.autoHandoff && !isKeepWarmOffered && (await read($, autoOfferAtom)) === 'open' && isHandoffWorthIt(facts),
       preloaded: await read($, preloadedAtom),
       sessionUsd: await read($, sessionUsdAtom),
       columns: e.props.bodyColumns,
@@ -549,6 +830,13 @@ export const register: Register = (on, options) => {
           .catch(error => $.ui.log(failed('turn keep-warm on', error), { to: 'debug' }))
       },
       declineKeepWarm: () => void declineKeepWarm?.().catch(error => $.ui.log(failed('close the keep-warm offer', error), { to: 'debug' })),
+      handoff: () => void startHandoff?.(true).catch(error => $.ui.log(failed('write a handoff', error), { to: 'debug' })),
+      enableAutoHandoff: () => {
+        void setAutoHandoff?.(true)
+          .then(problem => (problem === undefined ? undefined : $.ui.toast(`Automatic handoff was not turned on: ${problem}.`)))
+          .catch(error => $.ui.log(failed('turn the automatic handoff on', error), { to: 'debug' }))
+      },
+      declineAutoHandoff: () => void declineAutoHandoff?.().catch(error => $.ui.log(failed('close the handoff offer', error), { to: 'debug' })),
     }
 
     return drawBand($.ui.resolve(e), view, actions, await read($, isHiddenAtom)) ?? next(e)
@@ -558,14 +846,25 @@ export const register: Register = (on, options) => {
     const cache = await read($, cacheAtom)
     const now = Math.max(cache.now, await $.clock.now())
     const logDir = recorder.logDir
+    const isKeepWarmOffered = config.keepWarm === 0 && cache.isTtlKnown === true && (await read($, offerAtom)) === 'open'
+    const facts = {
+      rows: await read($, rowsAtom),
+      preloaded: await read($, preloadedAtom),
+      cache,
+      handoff: await read($, handoffAtom),
+      promptNo: await read($, promptNoAtom),
+      now,
+    }
     const view: BandView = {
       rows: await read($, rowsAtom),
       promptCount: await read($, promptNoAtom),
       unit: await read($, unitAtom),
       isLight: await read($, isLightAtom),
       cache: cacheLeft(cache, now, config.keepWarm),
-      offer:
-        config.keepWarm === 0 && cache.isTtlKnown === true && (await read($, offerAtom)) === 'open' ? { count: KEEP_WARM_ON } : undefined,
+      offer: isKeepWarmOffered ? { count: KEEP_WARM_ON } : undefined,
+      advice: suggested(adviceFor(facts)),
+      // One offer at a time: this one once keep-warm's is answered, and only where a handoff would pay.
+      autoOffer: !config.autoHandoff && !isKeepWarmOffered && (await read($, autoOfferAtom)) === 'open' && isHandoffWorthIt(facts),
       preloaded: await read($, preloadedAtom),
       sessionUsd: await read($, sessionUsdAtom),
       columns: e.props.bodyColumns,
@@ -586,6 +885,13 @@ export const register: Register = (on, options) => {
           .catch(error => $.ui.log(failed('turn keep-warm on', error), { to: 'debug' }))
       },
       declineKeepWarm: () => void declineKeepWarm?.().catch(error => $.ui.log(failed('close the keep-warm offer', error), { to: 'debug' })),
+      handoff: () => void startHandoff?.(true).catch(error => $.ui.log(failed('write a handoff', error), { to: 'debug' })),
+      enableAutoHandoff: () => {
+        void setAutoHandoff?.(true)
+          .then(problem => (problem === undefined ? undefined : $.ui.toast(`Automatic handoff was not turned on: ${problem}.`)))
+          .catch(error => $.ui.log(failed('turn the automatic handoff on', error), { to: 'debug' }))
+      },
+      declineAutoHandoff: () => void declineAutoHandoff?.().catch(error => $.ui.log(failed('close the handoff offer', error), { to: 'debug' })),
     }
     const { Text } = $.ui.resolve(e)
 

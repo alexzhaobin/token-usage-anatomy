@@ -57,6 +57,8 @@ export type PromptInput = {
   keepWarm?: { requests: number; cacheReadTokens: number; costUsd: number }
   /** What the prompt read from a cache kept warm past its lifetime. */
   cacheKeptTokens?: number
+  /** What handoff prompts written since the prompt before cost. */
+  handoffUsd?: number
   transcriptRequests: number
   subagents?: SubagentSummary
   engine: {
@@ -101,8 +103,8 @@ export function buildPromptRow(input: PromptInput): PromptResult {
   const tokens = tokenParts(steps)
   const subagentUsd = input.subagents?.estCostUsd ?? 0
   const estUsd = total(parts)
-  // Keep-warm requests are in the engine's count and in rows of their own.
-  const warmUsd = input.keepWarm?.costUsd ?? 0
+  // Keep-warm and handoff requests are in the engine's count and in rows of their own.
+  const warmUsd = (input.keepWarm?.costUsd ?? 0) + (input.handoffUsd ?? 0)
   const diff = input.engine.deltaUsd === undefined ? 0 : input.engine.deltaUsd - estUsd - subagentUsd - warmUsd
   const unattributedUsd = diff >= NOISE_USD ? diff : 0
   const overUsd = diff <= -NOISE_USD ? -diff : 0
@@ -156,6 +158,7 @@ export function buildPromptRow(input: PromptInput): PromptResult {
           keepWarmCostUsd: round(input.keepWarm.costUsd),
         }),
     ...(input.cacheKeptTokens === undefined ? {} : { cacheKeptTokens: input.cacheKeptTokens }),
+    ...(input.handoffUsd === undefined || input.handoffUsd === 0 ? {} : { handoffCostUsd: round(input.handoffUsd) }),
     // The context window, request by request.
     contextTokens: contexts.at(-1) ?? 0,
     peakContextTokens: contexts.length === 0 ? 0 : Math.max(...contexts.slice(-MAX_LIST)),
@@ -308,6 +311,34 @@ export function buildKeepWarmRow(input: {
     extend: input.extend,
     limit: input.limit,
     ttlMs: input.ttlMs,
+    inputTokens: input.tokens.inputTokens,
+    cacheReadTokens: input.tokens.cacheReadTokens,
+    cacheCreationTokens: input.tokens.cacheCreationTokens,
+    outputTokens: input.tokens.outputTokens,
+    pricesAsOf: PRICES.asOf,
+    estCostUsd: round(input.costUsd),
+  }
+}
+
+/** One handoff prompt written: what the request took. The prompt itself is in its file, not here. */
+export function buildHandoffRow(input: {
+  at: string
+  promptNo: number
+  model: string
+  /** Written before the cache lapsed, not on the person's command. */
+  isAuto: boolean
+  /** The handoff prompt's own size, estimated from its length. */
+  handoffTokens: number
+  tokens: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number }
+  costUsd: number
+}): Row {
+  return {
+    kind: 'handoff',
+    at: input.at,
+    promptNo: input.promptNo,
+    model: input.model,
+    isAuto: input.isAuto,
+    handoffTokens: input.handoffTokens,
     inputTokens: input.tokens.inputTokens,
     cacheReadTokens: input.tokens.cacheReadTokens,
     cacheCreationTokens: input.tokens.cacheCreationTokens,

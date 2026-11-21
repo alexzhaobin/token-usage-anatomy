@@ -10,6 +10,7 @@
 // browser is driven over the DevTools protocol with Node's own WebSocket.
 
 import { spawn, spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -141,6 +142,9 @@ const segment2 = jsonl([
     estSubagentUsd: 0.01,
   }),
   { kind: 'compact', at: '2026-01-02T03:31:00.000Z', trigger: 'auto', tokensBefore: 180_000, tokensAfter: 30_000 },
+  // A handoff written unasked before the cache lapsed, and one on command.
+  { kind: 'handoff', at: '2026-01-02T03:37:00.000Z', promptNo: 3, model: 'claude-opus-5-5', isAuto: true, handoffTokens: 800, inputTokens: 200, cacheReadTokens: 30_000, cacheCreationTokens: 0, outputTokens: 1_500, estCostUsd: 0.036 },
+  { kind: 'handoff', at: '2026-01-02T03:41:00.000Z', promptNo: 4, model: 'claude-opus-5-5', isAuto: false, handoffTokens: 900, inputTokens: 200, cacheReadTokens: 30_000, cacheCreationTokens: 0, outputTokens: 1_500, estCostUsd: 0.036 },
   // Two renewals before prompt 4, which then read what they kept.
   { kind: 'keepwarm', at: '2026-01-02T03:35:00.000Z', promptNo: 3, model: 'claude-opus-5-5', outcome: 'extended', extend: 1, limit: 2, ttlMs: 3_600_000, inputTokens: 30, cacheReadTokens: 30_000, cacheCreationTokens: 0, outputTokens: 4, estCostUsd: 0.006 },
   { kind: 'keepwarm', at: '2026-01-02T03:36:00.000Z', promptNo: 3, model: 'claude-opus-5-5', outcome: 'extended', extend: 2, limit: 2, ttlMs: 3_600_000, inputTokens: 30, cacheReadTokens: 30_000, cacheCreationTokens: 0, outputTokens: 4, estCostUsd: 0.006 },
@@ -172,6 +176,9 @@ writeFileSync(
     { id: 'sess-b', mtimeMs: 1_000, segments: 1, title: 'Older session' },
   ]))});\n`,
 )
+// Keep-warm and the automatic handoff, both off, as the mod writes them.
+const settingsStatement = settings => `window.TUA_SETTINGS = JSON.parse(${scriptString(JSON.stringify(settings))});\n`
+writeFileSync(join(logs, 'settings.js'), settingsStatement({ keepWarm: 0, autoHandoff: false }))
 writeFileSync(join(logs, 'data', 'sess-a.js'), dataStatement('sess-a', batch1) + dataStatement('sess-a', batch2))
 writeFileSync(join(logs, 'data', 'sess-a.2.js'), dataStatement('sess-a', segment2))
 // A log opened through the file picker.
@@ -306,9 +313,9 @@ await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true })
 await cdp.send('Emulation.setTimezoneOverride', { timezoneId: 'Asia/Tokyo' })
 const errors = []
 cdp.send('Log.enable')
-const pageUrl = pathToFileURL(join(logs, 'viewer.html')).href
+const fileUrl = pathToFileURL(join(logs, 'viewer.html')).href
 
-async function visit(hash) {
+async function visit(hash, pageUrl = fileUrl) {
   // Through a blank page, so a change of hash alone still loads the page afresh.
   const blank = cdp.once('Page.loadEventFired')
   await cdp.send('Page.navigate', { url: 'about:blank' })
@@ -344,6 +351,7 @@ try {
   const insights = await cdp.eval(`document.getElementById('insights')?.innerText || ''`)
   check('insights: the cold cache, from the rows', /went cold 1 time \(prompt #3\)/.test(insights) && /after a pause longer than the cache lasts \(1 hour\)/.test(insights), insights)
   check('insights: the cache renewed, and what the renewals kept', /renewed 2 times while no prompt was running, re-reading 60k tokens \(about \$0\.012 at API list prices\)/.test(insights) && /Prompt #4 came back after the cache would have gone cold and read 30k tokens/.test(insights), insights)
+  check('insights: the handoffs written, and how many unasked', /A handoff prompt for a new chat was written 2 times \(1 just before the cache lapsed, unasked\), each with one request over the conversation: about \$0\.072 at API list prices\./.test(insights), insights)
   // Misses come from the request lists: #3 read 20k of the 67k #2 left cached.
   // #4's list starts mid-prompt, so it cannot be told and is not marked.
   const marks = await cdp.eval(`(() => {
@@ -433,6 +441,115 @@ try {
   check('the $ button shows the API list-price equivalent', (await cdp.eval(`document.querySelector('#chart-prompts h2').textContent`)) === 'API list-price equivalent per prompt' && (await cdp.eval(`document.querySelector('#tiles .tile .name').textContent`)) === 'API list-price equivalent')
   await noBadNumbers('dollars')
   await cdp.eval(`document.getElementById('unit-tokens').click()`)
+
+  // The two switches.
+  const settingRow = key => `document.querySelector('#settings [data-setting="${key}"]')`
+  const settingText = async key => await cdp.eval(`[...${settingRow(key)}.children].map(c => c.textContent).join(' | ')`)
+  const note = async () => await cdp.eval(`document.querySelector('#settings .note').textContent`)
+  const isSettingsOpen = async () => await cdp.eval(`document.getElementById('settings-dialog').open`)
+  const openSettings = async () => await cdp.eval(`document.getElementById('open-settings').click()`)
+  check('settings: out of the way until asked for, behind a button in the header', !(await isSettingsOpen()) && (await cdp.eval(`(() => { const b = document.getElementById('open-settings'); return !b.hidden && b.closest('header') !== null && b.textContent === 'Settings' && document.querySelector('#main #settings') === null })()`)))
+  await openSettings()
+  check('settings: the button opens them as a panel over the page', (await isSettingsOpen()) && (await cdp.eval(`document.getElementById('settings-dialog').matches(':modal')`)))
+  await cdp.eval(`document.querySelector('#settings .head button').click()`)
+  check('settings: Close puts the panel away', !(await isSettingsOpen()))
+  await openSettings()
+  check('settings: both shown off, each with a switch', (await settingText('keepWarm')).startsWith('Keep-warm | Off | the prompt cache lapses') && (await settingText('autoHandoff')) === 'Automatic handoff | Off | a handoff prompt is written only when you ask | Turn on', await settingText('autoHandoff'))
+  check('no card that has nothing to show leaves the word null on the page', await cdp.eval(`[...document.getElementById('main').childNodes].every(n => n.nodeType === 1)`))
+
+  // A browser without the folder dialog hands over the command instead.
+  await cdp.eval(`window.showDirectoryPicker = undefined`)
+  await cdp.eval(`${settingRow('keepWarm')}.querySelector('button').click()`)
+  await cdp.until(`/token-anatomy keepwarm on/.test(document.querySelector('#settings .note').textContent)`, 'the command to be offered')
+  check('settings: where the browser cannot write, the switch gives the command to run', /This browser cannot write the change/.test(await note()), await note())
+
+  // Writing. The browser's folder dialog cannot be driven here, so it is
+  // replaced by one that answers with a folder in the browser's own private
+  // file system: real handles, read and written as a folder on disk would
+  // be. Only a served page may use that file system, so for these checks
+  // the same folder is served from this machine.
+  const types = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8' }
+  const server = createServer((request, response) => {
+    try {
+      const name = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/+/, '')
+      const body = readFileSync(join(logs, name))
+      response.writeHead(200, { 'content-type': types[name.split('.').pop()] || 'application/octet-stream', 'cache-control': 'no-store' })
+      response.end(body)
+    } catch {
+      response.writeHead(404)
+      response.end()
+    }
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const served = `http://127.0.0.1:${server.address().port}/viewer.html`
+    await visit('#sess-a', served)
+    await openSettings()
+    const pick = (name, hasPage) => `(async () => {
+      window.picks = (window.picks || 0) + 1
+      const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(${JSON.stringify(name)}, { create: true })
+      if (${hasPage}) await folder.getFileHandle('viewer.html', { create: true })
+      return folder
+    })`
+    const written = async () => await cdp.eval(`(async () => {
+      try {
+        const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle('logs', { create: true })
+        return await (await (await folder.getFileHandle('settings-request.json')).getFile()).text()
+      } catch (error) {
+        return ''
+      }
+    })()`)
+    const waitFor = async (isDone, what, ms = 8_000) => {
+      const until = Date.now() + ms
+      while (Date.now() < until) {
+        if (await isDone()) return
+        await sleep(100)
+      }
+      throw new Error(`timed out waiting for ${what}`)
+    }
+
+    // A folder without this page in it first: nothing is written.
+    await cdp.eval(`window.showDirectoryPicker = ${pick('elsewhere', false)}`)
+    await cdp.eval(`${settingRow('keepWarm')}.querySelector('button').click()`)
+    await cdp.until(`/not this page's folder/.test(document.querySelector('#settings .note').textContent)`, 'the wrong folder to be refused')
+    check('settings: a folder that is not the page\'s own is refused, and nothing is written', (await written()) === '', await note())
+
+    await cdp.eval(`window.showDirectoryPicker = ${pick('logs', true)}`)
+    await cdp.eval(`${settingRow('keepWarm')}.querySelector('button').click()`)
+    await waitFor(async () => (await written()) !== '', 'the request to be written')
+    const asked = JSON.parse(await written())
+    check('settings: Turn on writes what was asked, and when, to settings-request.json', asked.keepWarm?.value === 2 && asked.keepWarm.at > 1_700_000_000_000 && asked.autoHandoff === undefined, JSON.stringify(asked))
+    check('settings: the switch waits for Claude Code to take it', (await settingText('keepWarm')).startsWith('Keep-warm | Turning on…') && (await cdp.eval(`${settingRow('keepWarm')}.querySelector('button').disabled`)), await settingText('keepWarm'))
+    check('settings: the panel stays open while it waits', await isSettingsOpen())
+
+    // The mod takes the request and writes the settings again: the page follows.
+    writeFileSync(join(logs, 'settings.js'), settingsStatement({ keepWarm: 2, autoHandoff: false }))
+    await cdp.until(`${settingRow('keepWarm')}.children[1].textContent === 'On'`, 'the page to see keep-warm on', 12_000)
+    check('settings: on once the mod says so, with the count and a way off', (await settingText('keepWarm')) === 'Keep-warm | On | renews the prompt cache up to 2 times after your last prompt, each with one small request | Turn off' && (await note()) === 'Keep-warm is on.', await settingText('keepWarm'))
+
+    // The other switch keeps the first one's request, with its own time.
+    await cdp.eval(`${settingRow('autoHandoff')}.querySelector('button').click()`)
+    await waitFor(async () => /autoHandoff/.test(await written()), 'the second request')
+    const both = JSON.parse(await written())
+    check('settings: a second switch adds its request and leaves the first as it was', both.autoHandoff?.value === true && both.keepWarm?.at === asked.keepWarm.at, JSON.stringify(both))
+
+    // On a later visit the folder is remembered: no dialog a second time.
+    await visit('#sess-a', served)
+    await openSettings()
+    await cdp.eval(`window.picks = 0; window.showDirectoryPicker = ${pick('elsewhere', false)}`)
+    await cdp.eval(`${settingRow('keepWarm')}.querySelector('button').click()`)
+    await waitFor(async () => { try { return JSON.parse(await written()).keepWarm.value === 0 } catch { return false } }, 'a request after the reload')
+    check('settings: on a later visit the folder is remembered, with no dialog', (await cdp.eval('window.picks')) === 0)
+  } finally {
+    server.close()
+    writeFileSync(join(logs, 'settings.js'), settingsStatement({ keepWarm: 0, autoHandoff: false }))
+  }
+
+  // A folder where the mod has not said what the settings are: no button.
+  rmSync(join(logs, 'settings.js'))
+  await visit('#sess-a')
+  check('settings: no button in a folder without settings.js', await cdp.eval(`document.getElementById('open-settings').hidden`))
+  writeFileSync(join(logs, 'settings.js'), settingsStatement({ keepWarm: 0, autoHandoff: false }))
 
   // Every session, then the one whose data file is missing.
   await visit('#all')

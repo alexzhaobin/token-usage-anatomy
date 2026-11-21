@@ -6,7 +6,7 @@ import type { FsEntry, FsStat, ModelForkResult, ProcessRunInit, ProcessRunResult
 import type { Host } from '../hooks/io'
 import type { Cell, Ports } from '../hooks/ports'
 import { initialCache } from '../hooks/state'
-import type { CostRow, Preloaded } from '../types'
+import type { CostRow, Handoff, Preloaded } from '../types'
 
 export const HOST: Host = {
   isWindows: false,
@@ -66,6 +66,7 @@ const cells = () => ({
   cache: cell(initialCache),
   preloaded: cell<Preloaded | null>(null),
   offer: cell<'open' | 'closed'>('open'),
+  handoff: cell<Handoff | null>(null),
 })
 
 export function fakeWorld(): FakeWorld {
@@ -180,6 +181,7 @@ export function fakeWorld(): FakeWorld {
       usage: async () => world.usage,
       breakdown: async () => world.usage,
       isAttended: async () => world.isAttended,
+      hasBand: async () => world.isAttended,
     },
     fork: async prompt => {
       world.forks.push(prompt)

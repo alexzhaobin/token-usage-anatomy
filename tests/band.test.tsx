@@ -343,7 +343,7 @@ describe('/token-anatomy', () => {
     expect((await $.command.run(run('show'))).text).toBe(
       'Token chart on: it appears above the prompt after your first prompt.',
     )
-    expect((await $.command.run(run('sideways'))).text).toBe('Usage: /token-anatomy [show|hide|open|keepwarm [on|off|0-12]]')
+    expect((await $.command.run(run('sideways'))).text).toBe('Usage: /token-anatomy [show|hide|open|handoff|autohandoff [on|off]|keepwarm [on|off|0-12]]')
   })
 
   test('where no surface draws the band, show opens a pane', async ($, on) => {

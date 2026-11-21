@@ -80,6 +80,20 @@ export type CacheClock = {
   keptFrom?: number
 }
 
+/** A handoff prompt the mod has saved: the first message of a new chat. */
+export type Handoff = {
+  /** The last prompt's number when it was written: stale once another is answered. */
+  promptNo: number
+  /** The file it is saved in, inside the log folder. */
+  path: string
+  /** Its size in tokens, estimated from its length. */
+  tokens: number
+  /** When it was written, in milliseconds since the epoch. */
+  at: number
+  /** Written before the cache lapsed, not on the person's command. */
+  isAuto: boolean
+}
+
 /** One category of the context window filled before the first prompt. */
 export type PreloadedPart = {
   name: string
@@ -108,15 +122,19 @@ declare module 'claude-code' {
       transcriptPath: string | null
       cache: Shaped<CacheClock>
       preloaded: Shaped<Preloaded | null>
+      handoff: Shaped<Handoff | null>
       /** The band is hidden (/token-anatomy hide). */
       isHidden: boolean
       /** The terminal's theme is light. */
       isLight: boolean
       /**
-       * Whether the band still offers to keep the cache warm: `open` until the
-       * person turns it on or says no (a no is kept between sessions).
+       * Whether the band offers to keep the cache warm: `open` until the
+       * person turns it on or says no, and again a day after that answer
+       * (its time is kept between sessions).
        */
       offer: 'open' | 'closed'
+      /** The same for the offer to write a handoff before the cache lapses. */
+      autoOffer: 'open' | 'closed'
       /** What the band's bars measure: new tokens (the default), cache reads alone, or dollars. */
       unit: 'tokens' | 'cacheRead' | 'usd'
     }

@@ -1,8 +1,8 @@
 # Token Usage Anatomy
 
-A Claude Code mod that shows how every prompt turns into input, output, cache-read and cache-write tokens, so you can get better results with fewer tokens. If you turn it on, it also keeps the prompt cache warm while you are away, so coming back does not cost a full rewrite of the context.
+A Claude Code mod that shows how every prompt turns into input, output, cache-read and cache-write tokens, so you can get better results with fewer tokens. It tells you when starting a new chat would cost less than carrying on, and writes the prompt that takes your context there. If you turn it on, it also keeps the prompt cache warm while you are away, so coming back does not cost a full rewrite of the context.
 
-**No telemetry, nothing sent to anyone new.** Everything the mod records stays in a folder on your machine, and the viewer page works offline from disk. Out of the box it sends nothing at all. The only request it can cause is the [keep-warm request](#keeping-the-cache-warm), which is off until you turn it on: Claude Code sends it to the model your session already uses, and it carries nothing but your own conversation and one fixed sentence.
+**No telemetry, nothing sent to anyone new.** Everything the mod records stays in a folder on your machine, and the viewer page works offline from disk. Out of the box it sends nothing at all. The only requests it can cause are the [handoff request](#carry-on-or-start-a-new-chat), sent when you ask for a handoff, and two things that are off until you turn them on: the [keep-warm request](#keeping-the-cache-warm) and the automatic handoff. Claude Code sends each to the model your session already uses, and each carries nothing but your own conversation and one fixed paragraph.
 
 ![The chart above the prompt: one bar per prompt, split into cache writes, input, thinking, answer and subagents, with the requests each prompt took and the cache misses marked in red](assets/screenshots/band-new-tokens.png)
 
@@ -21,7 +21,7 @@ Most usage tools give you a total: per day, per session, or a running count in t
 | A context percentage | What was loaded before you typed (tools, skills, MCP servers, memory) and what fills the window | Turn off the MCP servers and skills you do not use: every request re-sends them |
 | Subagents mixed in, or missing | Subagents as their own part, with their own context | See whether handing work to a subagent kept your context small or just cost more |
 
-**Recording costs no tokens.** The mod reads Claude Code's own transcript after each prompt. Its hooks only watch: nothing is added to the conversation, unlike analysis hooks that inject summaries or reminders, which are re-sent with every later request. Keeping the cache warm is the one thing that spends tokens, a few to save many. It is off until you turn it on, and it is counted in the open.
+**Recording costs no tokens.** The mod reads Claude Code's own transcript after each prompt. Its hooks only watch: nothing is added to the conversation, unlike analysis hooks that inject summaries or reminders, which are re-sent with every later request. Two things spend tokens, a few to save many, and both are counted in the open: writing a handoff prompt, and keeping the cache warm. Neither happens unless you ask for it or turn it on.
 
 **Better results, not only fewer tokens.** A context full of stale tool output is slower, more expensive and gives the model more to sift through, and when it fills up, compaction drops detail. Seeing the context grow, and what fills it, tells you when to `/compact`, `/clear` or start a new session before the answers suffer.
 
@@ -60,13 +60,14 @@ Under each bar is the number of model requests the prompt took, and a red **✗*
 
 Claude Code keeps your conversation in the prompt cache for 5 minutes or 1 hour after the last request; the mod reads which from the transcript. While it is there, each request reads the context at a tenth of the input price or less. Once it lapses, the next prompt writes the whole context again, at 1.25 times (5-minute cache) or twice (1-hour cache) the input price.
 
-So just before the cache lapses, the mod can have Claude Code send one small request that reads it, which renews it for another lifetime. Turned on, it does this **twice** after your last prompt: a 1-hour cache stays warm for three hours, a 5-minute cache for fifteen minutes. Then it lets the cache go cold, so a session you forgot stops costing anything.
+So just before the cache lapses, the mod can have Claude Code send one small request that reads it, which renews it for another lifetime. Turned on, it does this **twice** after your last prompt: a 1-hour cache stays warm for three hours, a 5-minute cache for fifteen minutes. Then, if you have turned the automatic handoff on and a new chat would start much smaller, it uses the cache's last minute to [write a handoff prompt](#carry-on-or-start-a-new-chat), and lets the cache go cold, so a session you forgot stops costing anything.
 
-**It is off until you turn it on**, because it spends tokens on your behalf. There are three ways:
+**It is off until you turn it on**, because it spends tokens on your behalf. There are four ways:
 
-- the chart offers it once, with **Turn on** and **No thanks** buttons; a no is remembered in every later session;
-- `/token-anatomy keepwarm on` (or a number from 1 to 12 in place of `on`); `/token-anatomy keepwarm off` turns it off again;
-- the `keepWarm` setting (see [Settings](#settings)).
+- the chart offers it, with **Turn on** and **No thanks** buttons; after a no it asks again a day later, in whichever session is open then;
+- `/token-anatomy keepwarm on` (or a number from 1 to 12 in place of `on`); `/token-anatomy keepwarm off` turns it off again. Either way the choice holds for every session you start afterwards;
+- the `keepWarm` setting (see [Settings](#settings));
+- its switch on [the viewer page](#the-viewer-page).
 
 While it is off, the first time in a session that a pause costs a rewrite, a short notice says how many tokens were sent again and names the command.
 
@@ -90,18 +91,49 @@ It never sends one:
 
 For longer breaks, set a higher number, up to `12`.
 
+Measured against the API: a cache entry written at minute 0 and read at minute 50 was still read at minute 70, past its own hour. What a late request had to write again was not found 20 minutes later, which is why a renewal that misses is the last one: the countdown is hidden, since what the cache holds is no longer known, and nothing more is sent until your next prompt.
+
+### Carry on, or start a new chat
+
+Every model request re-sends the whole conversation, so a long conversation is paid for again with each request: read from the cache while it is warm, written to it again once it has lapsed. A new chat starts from what Claude Code loads before the first prompt, plus whatever you tell it. Past a certain size, carrying the old context costs more than starting over.
+
+The mod works out where that point is from the session's own numbers: the context now, what is preloaded, how many requests your prompts take, the cache's state and lifetime, and the model's prices. When a new chat is clearly ahead, the chart says so:
+
+```
+A new chat is likely cheaper: every request here re-reads 200k, a new chat starts at about 21k and pays back within 2 prompts.  [Write handoff]
+```
+
+and once the cache has gone cold:
+
+```
+Cache cold: your next prompt here writes 200k again. A new chat from the saved handoff starts at about 20.1k.  [Copy handoff]
+```
+
+In VS Code and the mobile apps, where no chart is drawn above the prompt, the same hint is a notice, once a session.
+
+**`/token-anatomy handoff`** (or the button) writes the new chat's first prompt for you. One request goes over the conversation, read from the cache, and asks the model for a self-contained prompt of at most 600 words: the goal, the state of the work, the decisions and their reasons, the files and commands that matter, and what to do next. It is copied to the clipboard and saved as `handoffs/<session>.md` in the log folder. Start a new chat and paste it. Asked again before your next prompt, the command hands you the saved one and sends nothing.
+
+**Before the cache lapses for good**, the mod can write the handoff itself, in the cache's last minute, provided a new chat would start at least 30k tokens smaller. With keep-warm off that is the end of the cache's first lifetime; with keep-warm on, it comes after the renewals are used up. Reading a warm cache costs a tenth of the input price or less; once the cache is cold, the same request would cost as much as carrying on. So this is the last moment a handoff is cheap, and it is what makes the new chat the cheap way back after a long break. It is one request, once after each prompt: for a 200k-token context on Claude Opus 5, about $0.15 at API list prices, against $2.00 to write that context again. The clipboard is left alone and nothing is announced; the chart offers the saved handoff when you return. Like a renewal, it is never sent while a prompt runs, in a session nobody is looking at, or after `/model`.
+
+**This is off until you turn it on**, like keep-warm and in the same four ways: the chart offers it, with **Turn on** and **No thanks** buttons, in a session where it would pay (while the keep-warm offer is not showing, so there is one question at a time), and again a day after a no; `/token-anatomy autohandoff on` and `off`; the `autoHandoff` setting; or its switch on the viewer page.
+
+What the hint leaves out: how much the new chat will have to read again (files, mostly), and what the old conversation knows that 600 words do not carry. So it speaks up only when the gap is wide: a payback within two prompts and a context at least 30k tokens smaller. It is a prompt to consider, not a rule.
+
 ### The viewer page
 
 `viewer.html` sits in the log folder and opens in any browser, offline. It reads the whole history:
 
 ![The viewer page: totals, plain-language findings and new tokens per prompt with cache misses marked](assets/screenshots/viewer-overview.png)
 
+- A **Settings** button in the header: keep-warm and the automatic handoff, each on or off, with a switch (below).
 - Totals, then **What stands out**: plain-language findings computed from your rows, such as a cold cache and what writing it again cost, one prompt doing most of the work, or tool results filling the context. A finding appears only when the rows support it.
 - New tokens per prompt, the running total, each type on its own scale, the context size at every model request, what fills the context window, tool results, subagents and the cache hit rate, in all three views. A red **✗** under a bar marks a cache miss; hover the bar for what it cost and why (the idle time, or a compaction). Misses are found from each prompt's request list, so logs from earlier versions are marked too.
 - Every prompt and every model request in tables, and notes on how each figure was measured or estimated.
 - Charts work from the keyboard (one Tab stop each, arrow keys between columns, Escape closes the tooltip) and follow your light or dark theme.
 
 You can also open or drop `.jsonl` logs on the page, from another machine for example.
+
+**The Settings button** in the page's header opens a panel with two switches, which turn keep-warm and the automatic handoff on or off for every Claude Code session on the machine. A page opened from disk cannot reach Claude Code, so a switch writes what you asked for to `settings-request.json` in the log folder, and each open session reads that within a few seconds and says so in a notice; with no session open, the next one that starts takes it. The first time, the browser asks you to choose the page's own folder and to allow edits (the page shows the path and copies it for the dialog); on later visits it asks only to confirm. This needs Chrome or Edge. In other browsers the switch copies the command to run in Claude Code instead.
 
 ![The context size at every model request, dropping at a compaction, and what fills the context window](assets/screenshots/viewer-context.png)
 
@@ -112,7 +144,9 @@ You can also open or drop `.jsonl` logs on the page, from another machine for ex
 | `/token-anatomy` | Shows or hides the chart |
 | `/token-anatomy show`, `hide` | Sets it. In VS Code and the mobile apps, which draw no band, `show` opens the chart in a pane |
 | `/token-anatomy open` | Prints the link to `viewer.html` for this session |
-| `/token-anatomy keepwarm` | Says whether [keep-warm](#keeping-the-cache-warm) is on. `keepwarm on`, `keepwarm off` or `keepwarm 5` changes the setting, as `/config` would |
+| `/token-anatomy handoff` | Writes the first prompt of a new chat from this conversation, with one model request, copies it to the clipboard and saves it in the log folder (see [Carry on, or start a new chat](#carry-on-or-start-a-new-chat)) |
+| `/token-anatomy autohandoff` | Says whether the automatic handoff is on. `autohandoff on` or `autohandoff off` changes it, for this session and every one started afterwards |
+| `/token-anatomy keepwarm` | Says whether [keep-warm](#keeping-the-cache-warm) is on. `keepwarm on`, `keepwarm off` or `keepwarm 5` changes it, for this session and every one started afterwards |
 
 ## Settings
 
@@ -121,6 +155,7 @@ Set these with `/plugin` in Claude Code, or `claude plugin configure token-usage
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `keepWarm` | 0 (off) | How many times to renew the prompt cache after your last prompt, each with one small request just before it lapses. The offer in the chart and `/token-anatomy keepwarm on` set it to 2; the most is 12 |
+| `autoHandoff` | off | Write a handoff prompt, with one request, just before the cache lapses for good, when a new chat would start at least 30k tokens smaller. The offer in the chart and `/token-anatomy autohandoff on` turn it on. Off, a handoff is written only when you ask |
 | `recordRequests` | off | Also writes one row per model request, subagents' included |
 | `includePromptText` | on | Stores the first 2,000 characters of each prompt in its row, so the viewer can label prompts. Off, prompts are shown by number and no prompt text is written anywhere |
 | `logDir` | empty | The log folder. Empty means `~/.claude/token-usage-anatomy/` |
@@ -143,15 +178,22 @@ Set these with `/plugin` in Claude Code, or `claude plugin configure token-usage
 | `usage-index.js` | The list of sessions, newest first |
 | `pricing.js` | The price table the rows were priced with |
 | `viewer.html` | A copy of `assets/viewer.html`, refreshed when a session starts |
+| `settings.js` | Whether keep-warm and the automatic handoff are on, for the viewer's switches to show |
+| `handoffs/<session>.md` | The handoff prompt for a new chat, once one is written: a summary of your conversation in the model's words, replaced each time. Written on `/token-anatomy handoff`, its button, and by the automatic handoff once you have turned that on |
 
-It also keeps session titles in Claude Code's per-plugin store, so the viewer can name sessions, and your answer to the keep-warm offer, so it is asked once. Turning keep-warm on or off from the chart or the command changes the `keepWarm` setting in your Claude Code settings, as `/config` would.
+The viewer page itself writes one file there, `settings-request.json`, and only when you press one of its switches: the setting, the value asked for and the time. The mod reads it and nothing else acts on it. The page also asks the browser to remember the folder you chose, so a later visit needs no dialog.
+
+It also keeps session titles in Claude Code's per-plugin store, so the viewer can name sessions, and when you last answered each of the two offers, so each waits a day before it asks again, and the time of the last request it took from the viewer's switches, so no session takes one twice. Turning keep-warm or the automatic handoff on or off from the chart or a command changes its setting where Claude Code lists it in `/config`; where it does not, the choice is kept in the same store.
 
 **Runs**, always with paths passed as arguments, never pasted into a command:
 
 - `scripts/io.sh` with `sh` (macOS, Linux) or `scripts/io.ps1` with PowerShell (Windows), to append rows to the log and to read transcripts larger than 4 MiB.
 - For the `auto` theme only: `defaults read -g AppleInterfaceStyle` (macOS), `gsettings get org.gnome.desktop.interface color-scheme` (GNOME) or `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize /v AppsUseLightTheme` (Windows).
 
-**Sends**, only once you have turned keep-warm on: the keep-warm request described [above](#keeping-the-cache-warm), through Claude Code's own connection to the model the session already uses (`$.model.fork`). It holds what your last request held, plus one fixed sentence. The mod reads only the token counts of the reply.
+**Sends**, through Claude Code's own connection to the model the session already uses (`$.model.fork`), each holding what your last request held plus one fixed paragraph:
+
+- the keep-warm request described [above](#keeping-the-cache-warm), only once you have turned keep-warm on. The mod reads only the token counts of the reply;
+- the handoff request, when you run `/token-anatomy handoff` or press its button, and, only once you have turned the automatic handoff on, once before the cache lapses for good. The reply is the handoff prompt: it goes to the file above and, when you asked, to your clipboard.
 
 **Never**: no network requests of its own, no telemetry, nothing sent to any other service, nothing written outside the log folder, no tool output or file contents stored. If anything in the mod fails, it notes the error in Claude Code's debug log and the session carries on.
 
@@ -160,7 +202,8 @@ It also keeps session titles in Claude Code's per-plugin store, so the viewer ca
 - **Tokens** come from the transcript, request by request, matched to the hooks' own counts. Claude Code writes up to three transcript lines for one streamed request; each request is counted once.
 - **Thinking** tokens are the API's own count where it reports one. Where it does not, they are estimated from the share of thinking text, and the viewer marks them "(est.)".
 - **Dollars** are priced per request from [`hooks/prices.ts`](hooks/prices.ts), a dated table copied from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing): 5-minute and 1-hour cache writes, long-prompt rates, fast mode and US-only inference included. The band and viewer show the table's date.
-- **Keep-warm requests** are priced like any other request and kept out of the prompts' bars: each has its own row, and the next prompt's row carries their count and price (`keepWarmRequests`, `keepWarmCostUsd`).
+- **Keep-warm and handoff requests** are priced like any other request and kept out of the prompts' bars: each has its own row, and the next prompt's row carries their count and price (`keepWarmRequests`, `keepWarmCostUsd`, `handoffCostUsd`). A handoff's row holds the request's tokens and the prompt's length, never its text.
+- **The new-chat hint** compares only what the context costs each way, since the work itself costs the same. Carrying on: the next request reads the context (or writes it again, if the cache is cold), and so does every request after. A new chat: the handoff request (a read of this context and about 2,000 output tokens; nothing if one is saved), then a first write of what is preloaded plus the handoff, then reads of that. The payback is the number of prompts, at this session's average requests per prompt, until the second total is the smaller. It is shown only once the context, the preloaded part, the model and the cache's lifetime are all known.
 - **Unattributed**: after each prompt the mod compares its total with Claude Code's own cost count. A shortfall (from background calls that leave no transcript entry, for example) is drawn as "unattributed"; an excess is noted. Neither is hidden.
 
 ## Uninstall
