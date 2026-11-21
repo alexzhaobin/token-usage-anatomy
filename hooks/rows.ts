@@ -53,6 +53,10 @@ export type PromptInput = {
   fallbackUsage?: ModelUsage & { model: string }
   tools: Record<string, ToolStat>
   idleBeforeMs?: number
+  /** Keep-warm requests sent since the prompt before: how many, what they read and cost. */
+  keepWarm?: { requests: number; cacheReadTokens: number; costUsd: number }
+  /** What the prompt read from a cache kept warm past its lifetime. */
+  cacheKeptTokens?: number
   transcriptRequests: number
   subagents?: SubagentSummary
   engine: {
@@ -97,7 +101,9 @@ export function buildPromptRow(input: PromptInput): PromptResult {
   const tokens = tokenParts(steps)
   const subagentUsd = input.subagents?.estCostUsd ?? 0
   const estUsd = total(parts)
-  const diff = input.engine.deltaUsd === undefined ? 0 : input.engine.deltaUsd - estUsd - subagentUsd
+  // Keep-warm requests are in the engine's count and in rows of their own.
+  const warmUsd = input.keepWarm?.costUsd ?? 0
+  const diff = input.engine.deltaUsd === undefined ? 0 : input.engine.deltaUsd - estUsd - subagentUsd - warmUsd
   const unattributedUsd = diff >= NOISE_USD ? diff : 0
   const overUsd = diff <= -NOISE_USD ? -diff : 0
   const contexts = steps.map(step => contextOf(step.tokens))
@@ -142,6 +148,14 @@ export function buildPromptRow(input: PromptInput): PromptResult {
     cacheLostTokens: sum(step => (step.isCold ? step.cacheLost : 0)),
     recachedTokens: sum(step => (step.isCold ? step.tokens.cacheCreationTokens : 0)),
     idleBeforeMs: input.idleBeforeMs,
+    ...(input.keepWarm === undefined
+      ? {}
+      : {
+          keepWarmRequests: input.keepWarm.requests,
+          keepWarmCacheReadTokens: input.keepWarm.cacheReadTokens,
+          keepWarmCostUsd: round(input.keepWarm.costUsd),
+        }),
+    ...(input.cacheKeptTokens === undefined ? {} : { cacheKeptTokens: input.cacheKeptTokens }),
     // The context window, request by request.
     contextTokens: contexts.at(-1) ?? 0,
     peakContextTokens: contexts.length === 0 ? 0 : Math.max(...contexts.slice(-MAX_LIST)),
@@ -267,6 +281,40 @@ export function preloadedOf(usage: SessionUsage): Preloaded | null {
   const tokens = parts.reduce((sum, part) => sum + part.tokens, 0)
 
   return tokens === 0 ? null : { tokens, window: usage.context.window, parts }
+}
+
+/** One keep-warm request: what it read, what it cost and how it went. */
+export function buildKeepWarmRow(input: {
+  at: string
+  promptNo: number
+  model: string
+  outcome: string
+  /** Why no request was answered, when one was not. */
+  reason?: string
+  /** Which keep-warm request since the last prompt this was, from 1, and the limit. */
+  extend: number
+  limit: number
+  ttlMs: number
+  tokens: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number }
+  costUsd: number
+}): Row {
+  return {
+    kind: 'keepwarm',
+    at: input.at,
+    promptNo: input.promptNo,
+    model: input.model,
+    outcome: input.outcome,
+    ...(input.reason === undefined ? {} : { reason: input.reason }),
+    extend: input.extend,
+    limit: input.limit,
+    ttlMs: input.ttlMs,
+    inputTokens: input.tokens.inputTokens,
+    cacheReadTokens: input.tokens.cacheReadTokens,
+    cacheCreationTokens: input.tokens.cacheCreationTokens,
+    outputTokens: input.tokens.outputTokens,
+    pricesAsOf: PRICES.asOf,
+    estCostUsd: round(input.costUsd),
+  }
 }
 
 export function buildCompactRow(

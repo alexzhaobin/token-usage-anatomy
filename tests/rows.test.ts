@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
 
-import { buildPromptRow, labelOf, preloadedOf } from '../hooks/rows'
+import { buildKeepWarmRow, buildPromptRow, labelOf, preloadedOf } from '../hooks/rows'
 import { MIN_CACHE_LOST, cacheLostOf, priceStep } from '../hooks/steps'
 import type { Step } from '../hooks/steps'
 import { Agents, subagentPath, summarise } from '../hooks/subagents'
@@ -82,11 +82,51 @@ describe('buildPromptRow', () => {
     expect(built.row).toMatchObject({ cacheMissRequests: 1, cacheLostTokens: 40_000, recachedTokens: 41_000 })
   })
 
+  test('keep-warm requests are counted beside the prompt, never as unattributed', () => {
+    // The engine's count grew by the prompt's $0.012 and a renewal's $0.004.
+    const built = buildPromptRow({
+      ...base,
+      steps: [priceStep(step(), undefined)],
+      keepWarm: { requests: 2, cacheReadTokens: 40_000, costUsd: 0.004 },
+      cacheKeptTokens: 20_000,
+      engine: { deltaUsd: 0.016 },
+    })
+
+    expect(built.unattributedUsd).toBe(0)
+    expect(built.overUsd).toBe(0)
+    expect(built.row).toMatchObject({
+      keepWarmRequests: 2,
+      keepWarmCacheReadTokens: 40_000,
+      keepWarmCostUsd: 0.004,
+      cacheKeptTokens: 20_000,
+    })
+    expect('keepWarmRequests' in buildPromptRow({ ...base, steps: [], engine: {} }).row).toBe(false)
+  })
+
   test('no prompt text unless given', () => {
     const built = buildPromptRow({ ...base, steps: [], engine: {} })
 
     expect('label' in built.row).toBe(false)
     expect('prompt' in built.row).toBe(false)
+  })
+})
+
+describe('buildKeepWarmRow', () => {
+  test('what the request read and cost, and which renewal it was', () => {
+    const row = buildKeepWarmRow({
+      at: '2026-11-05T00:00:00.000Z',
+      promptNo: 3,
+      model: 'claude-sonnet-5-5',
+      outcome: 'extended',
+      extend: 1,
+      limit: 2,
+      ttlMs: 3_600_000,
+      tokens: { inputTokens: 30, outputTokens: 4, cacheReadTokens: 100_000, cacheCreationTokens: 0 },
+      costUsd: 0.0101,
+    })
+
+    expect(row).toMatchObject({ kind: 'keepwarm', outcome: 'extended', extend: 1, limit: 2, cacheReadTokens: 100_000, estCostUsd: 0.0101 })
+    expect('reason' in row).toBe(false)
   })
 })
 

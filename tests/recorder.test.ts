@@ -3,7 +3,8 @@
 // everything beneath (files, processes, the session).
 
 import { describe, expect, mock, test } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { MockClock, TestBody } from 'claude-code/testing'
+import type { ModelForkResult, On } from 'claude-code'
 
 import { SCHEMA } from '../hooks/logbook'
 import { base64Of } from './fakes'
@@ -34,6 +35,16 @@ type World = {
   logs: string[]
   /** Each model request's usage in turn; USAGE_A once they run out. */
   usages: Array<typeof USAGE_A>
+  clock: MockClock
+  /** What the mod keeps between sessions. */
+  store: Map<string, unknown>
+  /** The session's model, as /model shows it. */
+  model: string
+  /** The surfaces the session draws on: none, as in a `-p` run, unless a test names some. */
+  surfaces: string[]
+  /** How many keep-warm requests the mod sent, and what each is answered. */
+  forks: number
+  forkResult: ModelForkResult
 }
 
 /**
@@ -43,14 +54,36 @@ type World = {
 const fileKey = (path: string): string => path.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
 
 function standIn(on: On): World {
-  const world: World = { files: new Map(), engineUsd: 0, isBroken: false, logs: [], usages: [] }
+  const world: World = {
+    files: new Map(),
+    engineUsd: 0,
+    isBroken: false,
+    logs: [],
+    usages: [],
+    clock: mock.clock(on, { now: 1_000_000 }),
+    store: new Map(),
+    model: 'claude-opus-5-5',
+    surfaces: [],
+    forks: 0,
+    // Reads all the first request left in the cache, as a renewal in time does.
+    forkResult: {
+      isAnswered: true,
+      text: 'OK',
+      usage: { input_tokens: 30, output_tokens: 4, cache_read_input_tokens: 7_000, cache_creation_input_tokens: 0 },
+    },
+  }
   const fail = (path: string) => {
     throw new Error(`ENOENT: ${path}`)
   }
 
   mock.env(on, { HOME: '/home/me' })
-  mock.store(on)
-  mock.clock(on, { now: 1_000_000 })
+  // The plugin's own store, kept where a test can read it.
+  on('store.get', (_, e) => ({ value: world.store.get(e.key) }))
+  on('store.set', (_, e) => {
+    world.store.set(e.key, e.value)
+
+    return { value: undefined }
+  })
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('classic.SessionStart', () => ({}))
@@ -64,7 +97,13 @@ function standIn(on: On): World {
     return { value: undefined }
   })
   on('session.id', () => ({ value: 'session-1' }))
-  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.model', () => ({ value: world.model }))
+  on('session.surfaces', () => ({ value: world.surfaces as Array<'terminal'> }))
+  on('model.fork', () => {
+    world.forks += 1
+
+    return { value: world.forkResult }
+  })
   on('session.usage', () => ({
     value: { startedAt: 0, context: { tokens: 7_310, window: 1_000_000 }, rateLimits: [], cost: { usd: world.engineUsd } },
   }))
@@ -328,6 +367,264 @@ describe('cache misses', () => {
       [1, 6_500],
     ])
     expect(bars.map(bar => bar.cacheLost)).toEqual([undefined, undefined, 6_500])
+  })
+})
+
+describe('keeping the cache warm', () => {
+  const HOUR = 3_600_000
+  /** The setting turned on, as the offer or /token-anatomy keepwarm on leaves it. */
+  const ON = { options: { keepWarm: 2 } }
+  const keepWarmRows = (world: World) => rowsOf(world).filter(row => row.kind === 'keepwarm')
+
+  /** One answered prompt whose transcript shows a 1-hour cache write: 7,000 tokens cached. */
+  async function firstPrompt($: Parameters<TestBody>[0], on: On, world: World): Promise<void> {
+    world.surfaces = ['terminal']
+    world.files.set(TRANSCRIPT, lines(0, 2))
+    // The clock that counts the cache down starts once the command is registered.
+    on('command.register', (_, e) => ({ value: { command: e.name } }))
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await $.classic.SessionStart({ source: 'startup', transcript_path: TRANSCRIPT })
+    await $.turn.start({ turnId: 't1', text: 'Explain the log fields' })
+    await drain($.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 }))
+    world.files.set(TRANSCRIPT, lines(0, 4))
+    await $.turn.complete({ turnId: 't1', reason: 'answer', answer: '', durationMs: 9, isAborted: false, usage: USAGE_A })
+    await until(() => promptRows(world).length === 1)
+  }
+
+  test('renewed just before it lapses, twice, then left to go cold', ON, async ($, on) => {
+    const world = standIn(on)
+    await firstPrompt($, on, world)
+
+    // Nothing while the cache has more than a minute left.
+    await world.clock.advance(HOUR - 90_000)
+    expect(world.forks).toBe(0)
+
+    await world.clock.advance(60_000)
+    await until(() => keepWarmRows(world).length === 1)
+    expect(world.forks).toBe(1)
+    expect(keepWarmRows(world)[0]).toMatchObject({
+      outcome: 'extended',
+      extend: 1,
+      limit: 2,
+      ttlMs: HOUR,
+      cacheReadTokens: 7_000,
+      model: 'claude-opus-5-5',
+      promptNo: 1,
+    })
+
+    // A second hour, a second request; after the third hour, none.
+    await world.clock.advance(HOUR)
+    expect(world.forks).toBe(2)
+    await world.clock.advance(2 * HOUR)
+    expect(world.forks).toBe(2)
+  })
+
+  test('the prompt after a renewal reads the cache, and its row says what was kept', ON, async ($, on) => {
+    const world = standIn(on)
+    const bars: Array<{ n: number; cacheKept?: number }> = []
+    on('state.set', ($, e, next) => {
+      if (e.plugin === 'token-usage-anatomy' && e.key === 'rows') {
+        bars.splice(0, bars.length, ...(e.value as { value: typeof bars }).value)
+      }
+
+      return next(e)
+    })
+    await firstPrompt($, on, world)
+    await world.clock.advance(HOUR + 10 * 60_000)
+    expect(world.forks).toBe(1)
+
+    // Seventy minutes after the first prompt: cold without the renewal.
+    world.usages = [{ ...USAGE_A, cache_read_input_tokens: 7_000, cache_creation_input_tokens: 500 }]
+    world.engineUsd = 1
+    await $.turn.start({ turnId: 't2', text: 'next' })
+    await drain($.turn.step({ turnId: 't2', index: 0, model: 'claude-opus-5-5', messageCount: 3 }))
+    await $.turn.complete({ turnId: 't2', reason: 'answer', answer: '', durationMs: 9, isAborted: false, usage: USAGE_A })
+    // The transcript holds no second response: the mod stops waiting for it.
+    await world.clock.advance(2_000)
+    await until(() => promptRows(world).length === 2)
+
+    expect(promptRows(world)[1]).toMatchObject({
+      cacheMissRequests: 0,
+      cacheKeptTokens: 7_000,
+      keepWarmRequests: 1,
+      keepWarmCacheReadTokens: 7_000,
+    })
+    expect(bars.map(bar => bar.cacheKept)).toEqual([undefined, 7_000])
+
+    // The person is back: the count starts over.
+    await world.clock.advance(HOUR)
+    expect(world.forks).toBe(2)
+  })
+
+  test('never while a turn runs', ON, async ($, on) => {
+    const world = standIn(on)
+    await firstPrompt($, on, world)
+    await $.turn.start({ turnId: 't2', text: 'a long job' })
+    await world.clock.advance(HOUR)
+
+    expect(world.forks).toBe(0)
+  })
+
+  test('never where nobody is looking, or after /model', ON, async ($, on) => {
+    const world = standIn(on)
+    await firstPrompt($, on, world)
+    world.surfaces = []
+    await world.clock.advance(HOUR - 30_000)
+    expect(world.forks).toBe(0)
+
+    world.surfaces = ['terminal']
+    world.model = 'claude-sonnet-5-5'
+    await world.clock.advance(60_000)
+    expect(world.forks).toBe(0)
+  })
+
+  test('a renewal that comes too late is the last', ON, async ($, on) => {
+    const world = standIn(on)
+    await firstPrompt($, on, world)
+    // It read only the system prompt and wrote the rest again.
+    world.forkResult = {
+      isAnswered: true,
+      text: 'OK',
+      usage: { input_tokens: 30, output_tokens: 4, cache_read_input_tokens: 1_000, cache_creation_input_tokens: 6_000 },
+    }
+    await world.clock.advance(HOUR)
+    await until(() => keepWarmRows(world).length === 1)
+    await world.clock.advance(2 * HOUR)
+
+    expect(world.forks).toBe(1)
+    expect(keepWarmRows(world)[0]).toMatchObject({ outcome: 'missed', cacheCreationTokens: 6_000 })
+  })
+
+  test('a request that fails is counted, so it is not sent over and over', ON, async ($, on) => {
+    const world = standIn(on)
+    await firstPrompt($, on, world)
+    world.forkResult = { isAnswered: false, reason: 'nothing-to-fork' }
+    await world.clock.advance(2 * HOUR)
+
+    expect(world.forks).toBe(2)
+    expect(keepWarmRows(world).map(row => [row.outcome, row.reason])).toEqual([
+      ['failed', 'nothing-to-fork'],
+      ['failed', 'nothing-to-fork'],
+    ])
+  })
+
+  /** The setting's row in /config, and every change made to it. */
+  function settingRow(on: On): Array<{ key: string; value: unknown }> {
+    const changes: Array<{ key: string; value: unknown }> = []
+    on('config.list', () => ({
+      value: [
+        {
+          key: 'token-usage-anatomy.keepWarm',
+          label: 'Keep the cache warm',
+          kind: 'number' as const,
+          value: 0,
+          provider: { plugin: 'token-usage-anatomy', tier: 'user' as const },
+          isLocked: false,
+        },
+      ],
+    }))
+    on('config.set', (_, e) => {
+      changes.push({ key: e.key, value: e.value })
+
+      return { value: e.value }
+    })
+
+    return changes
+  }
+
+  const BAND = {
+    plugin: 'token-usage-anatomy',
+    component: 'AbovePrompt',
+    requestId: 'band',
+    surface: 'terminal',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 24, bodyColumns: 80, scroll: { offset: 0, bodyRows: 24 }, view: {} },
+  } as const
+  const OFFER = { type: 'Text', text: /Keep the cache warm while you are away\?/ } as const
+
+  test('off until turned on: nothing is sent, and the band offers it', async ($, on) => {
+    const world = standIn(on)
+    const changes = settingRow(on)
+    await firstPrompt($, on, world)
+    await world.clock.advance(2 * HOUR)
+    expect(world.forks).toBe(0)
+
+    const ui = await $.ui.mount(BAND)
+    expect(await ui.find(OFFER)).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /renewed/ })).toBeUndefined()
+
+    // Turn on: the setting changes as in /config, and the offer is gone.
+    await ui.press({ key: 'keepwarm-on' })
+    expect(changes).toEqual([{ key: 'token-usage-anatomy.keepWarm', value: 2 }])
+    expect(await ui.find(OFFER)).toBeUndefined()
+    await ui.unmount()
+
+    // From the next prompt on the cache is renewed.
+    await $.turn.start({ turnId: 't2', text: 'next' })
+    await drain($.turn.step({ turnId: 't2', index: 0, model: 'claude-opus-5-5', messageCount: 3 }))
+    await $.turn.complete({ turnId: 't2', reason: 'answer', answer: '', durationMs: 9, isAborted: false, usage: USAGE_A })
+    await world.clock.advance(HOUR)
+    expect(world.forks).toBe(1)
+  })
+
+  test('a no to the offer is kept, and nothing is sent', async ($, on) => {
+    const world = standIn(on)
+    const changes = settingRow(on)
+    await firstPrompt($, on, world)
+
+    const ui = await $.ui.mount(BAND)
+    await ui.press({ key: 'keepwarm-no' })
+    expect(await ui.find(OFFER)).toBeUndefined()
+    expect(world.store.get('keepWarmOffer')).toBe('declined')
+    await ui.unmount()
+    await world.clock.advance(2 * HOUR)
+
+    expect(changes).toEqual([])
+    expect(world.forks).toBe(0)
+  })
+
+  test('/token-anatomy keepwarm says where it stands and changes the setting', async ($, on) => {
+    const world = standIn(on)
+    const changes = settingRow(on)
+    await firstPrompt($, on, world)
+    const run = (args: string) =>
+      $.command.run({ command: 'token-anatomy', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+
+    expect((await run('keepwarm')).text).toMatch(/^Keep-warm is off\. \/token-anatomy keepwarm on renews the prompt cache up to 2 times/)
+    expect((await run('keepwarm on')).text).toMatch(/^Keep-warm is on: the prompt cache is renewed up to 2 times/)
+    expect((await run('keepwarm 99')).text).toMatch(/up to 12 times/)
+    expect((await run('keepwarm 1')).text).toMatch(/up to 1 time /)
+    expect((await run('keepwarm off')).text).toMatch(/^Keep-warm is off/)
+    expect((await run('keepwarm maybe')).text).toMatch(/^Usage: /)
+    expect(changes.map(change => change.value)).toEqual([2, 12, 1, 0])
+    expect(world.store.get('keepWarmOffer')).toBe('declined')
+  })
+
+  test('off, a pause that cost a rewrite is said once, with the way to avoid it', async ($, on) => {
+    const world = standIn(on)
+    const toasts: string[] = []
+    on('ui.toast', (_, e) => {
+      toasts.push(e.text)
+
+      return { value: undefined }
+    })
+    await firstPrompt($, on, world)
+    await world.clock.advance(HOUR + 60_000)
+
+    // Back after the hour: only the system prompt's 1,000 tokens are still cached.
+    for (const turnId of ['t2', 't3']) {
+      world.usages = [{ ...USAGE_A, cache_read_input_tokens: 1_000, cache_creation_input_tokens: 6_800 }]
+      await $.turn.start({ turnId, text: 'next' })
+      await drain($.turn.step({ turnId, index: 0, model: 'claude-opus-5-5', messageCount: 3 }))
+      await $.turn.complete({ turnId, reason: 'answer', answer: '', durationMs: 9, isAborted: false, usage: USAGE_A })
+      await world.clock.advance(2_000)
+      await until(() => promptRows(world).length === (turnId === 't2' ? 2 : 3))
+      await world.clock.advance(HOUR + 60_000)
+    }
+
+    expect(world.forks).toBe(0)
+    expect(toasts).toEqual([
+      'The cache went cold while you were away: this prompt sent 6k tokens again. /token-anatomy keepwarm on renews it up to 2 times after each prompt.',
+    ])
   })
 })
 

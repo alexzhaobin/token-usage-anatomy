@@ -6,7 +6,7 @@
 // builds these closures once, each spelling out its call, and the rest of
 // the mod works through them. `claude plugin validate` lists every call.
 
-import type { AgentInfo, FsEntry, FsStat, ProcessRunInit, ProcessRunResult, SessionUsage } from 'claude-code'
+import type { AgentInfo, FsEntry, FsStat, ModelForkResult, ProcessRunInit, ProcessRunResult, SessionUsage } from 'claude-code'
 
 import type { CacheClock, CostRow, Preloaded } from '../types'
 
@@ -24,6 +24,7 @@ export type StateCells = {
   transcriptPath: Cell<string | null>
   cache: Cell<CacheClock>
   preloaded: Cell<Preloaded | null>
+  offer: Cell<'open' | 'closed'>
 }
 
 export type Ports = {
@@ -32,6 +33,8 @@ export type Ports = {
   sleep: (ms: number) => Promise<void>
   /** A line in Claude Code's debug log. */
   debug: (text: string) => void
+  /** A few seconds' notice in the corner, under the mod's name. */
+  toast: (text: string) => void
   fs: {
     readText: (path: string) => Promise<string>
     /** A file's bytes, base64-encoded. */
@@ -55,7 +58,14 @@ export type Ports = {
     usage: () => Promise<SessionUsage>
     /** The same with the context window broken down as /context does. */
     breakdown: () => Promise<SessionUsage>
+    /** A person can see the session: it draws on a surface (false in a `-p` run). */
+    isAttended: () => Promise<boolean>
   }
+  /**
+   * One request over the session's own conversation with `prompt` after it,
+   * read from the prompt cache; nothing is added to the conversation.
+   */
+  fork: (prompt: string) => Promise<ModelForkResult>
   agents: () => Promise<readonly AgentInfo[]>
   /** Session values, kept across hot reloads. */
   state: StateCells

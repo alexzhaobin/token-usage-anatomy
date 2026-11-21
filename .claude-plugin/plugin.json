@@ -11,6 +11,14 @@
   "icon": "./assets/icon.png",
   "types": "./types/index.d.ts",
   "userConfig": {
+    "keepWarm": {
+      "type": "number",
+      "title": "Keep the cache warm",
+      "description": "How many times to renew the prompt cache after your last prompt, with a small request just before it expires. 0 is off",
+      "default": 0,
+      "min": 0,
+      "max": 12
+    },
     "recordRequests": {
       "type": "boolean",
       "title": "Record every model request",

@@ -398,6 +398,7 @@
         prompts: [],
         contexts: [],
         compacts: [],
+        keepWarms: [],
         newerRows: 0,
         badLines: 0,
       }
@@ -430,6 +431,7 @@
       if (row.kind === 'prompt') session.prompts.push(normalisePrompt(row, session, at))
       else if (row.kind === 'context') session.contexts.push(normaliseContext(row, session, at))
       else if (row.kind === 'compact') session.compacts.push({ session, at, trigger: row.trigger, before: num(row.tokensBefore), after: num(row.tokensAfter), summarizer: row.summarizer })
+      else if (row.kind === 'keepwarm') session.keepWarms.push({ session, at, outcome: row.outcome, read: num(row.cacheReadTokens), usd: num(row.estCostUsd) })
       else if (row.kind === 'session' && typeof row.title === 'string') session.title = row.title
     }
   }
@@ -482,6 +484,8 @@
       recachedTokens: num(r.recachedTokens),
       // The row's own miss counts, for rows with no request list.
       rowMiss: { requests: num(r.cacheMissRequests), lost: num(r.cacheLostTokens), written: num(r.recachedTokens) },
+      // Read from a cache that keep-warm requests held past its lifetime.
+      cacheKept: num(r.cacheKeptTokens),
       contextEnd: num(r.contextTokens),
       contextPeak: Math.max(num(r.peakContextTokens), maxOf(byStep)),
       contextByStep: byStep,
@@ -662,9 +666,10 @@
     const prompts = sessions.flatMap(s => s.prompts).sort((a, b) => (isAll ? byTime(a, b) : a.n - b.n || byTime(a, b)))
     const contexts = sessions.flatMap(s => s.contexts).sort(byTime)
     const compacts = sessions.flatMap(s => s.compacts).sort(byTime)
+    const keepWarms = sessions.flatMap(s => s.keepWarms).sort(byTime)
     const order = new Map(sessions.map((s, i) => [s, i + 1]))
     for (const session of sessions) findMisses(session)
-    return { isAll, sessions, prompts, contexts, compacts, order }
+    return { isAll, sessions, prompts, contexts, compacts, keepWarms, order }
   }
 
   /** The cache stores at least this many tokens at a time; a smaller drop is no miss. */
@@ -876,6 +881,20 @@
       if (afterPause > 0) text += ` ${afterPause === cold.length ? (afterPause === 1 ? 'It' : 'All of them') : afterPause} came after a pause longer than the cache lasts (${uses1h ? '1 hour' : '5 minutes'}).`
       out.push(text)
     }
+
+    // Keep-warm requests: what renewing the cache took, and what it spared.
+    const renewals = view.keepWarms.filter(w => w.outcome === 'extended')
+    if (renewals.length > 0) {
+      const kept = prompts.filter(p => p.cacheKept > 0)
+      const renewalUsd = sum(renewals, w => w.usd)
+      let text = `The cache was renewed ${plural(renewals.length, 'time')} while no prompt was running, re-reading ${fmtTokens(sum(renewals, w => w.read))} tokens${renewalUsd > 0 ? ` (about ${fmtUsd(renewalUsd)} at API list prices)` : ''}.`
+      text += kept.length > 0
+        ? ` ${kept.length === 1 ? 'Prompt' : 'Prompts'} ${kept.slice(0, 8).map(p => barName(view, p)).join(', ')}${kept.length > 8 ? ', …' : ''} came back after the cache would have gone cold and read ${fmtTokens(sum(kept, p => p.cacheKept))} tokens from it, which would otherwise have been written again.`
+        : ' No prompt came back after the cache would have gone cold, so these renewals spared nothing.'
+      out.push(text)
+    }
+    const late = view.keepWarms.filter(w => w.outcome === 'missed')
+    if (late.length > 0) out.push(`${plural(late.length, 'keep-warm request')} read less than was cached, because the cache had lapsed or the start of the context had changed, and paid to write the rest again; no more were sent after ${late.length === 1 ? 'it' : 'each'}.`)
 
     // Context re-sent with every request.
     if (peak > 0 && input / peak >= 3) {

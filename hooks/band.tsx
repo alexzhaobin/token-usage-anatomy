@@ -39,6 +39,9 @@ const NOISE_USD = 0.0005
 /** A cache miss's mark, the countdown's last colour. */
 const MISS_COLOR = '#d63c3c'
 
+/** A cache kept warm past its lifetime: the countdown's first colour. */
+const KEPT_COLOR = '#1baf7a'
+
 export type SegmentKey = 'cacheRead' | 'cacheWrite' | 'input' | 'reasoning' | 'answer' | 'subagents' | 'unattributed'
 
 type Segment = { key: SegmentKey; label: string; light: string; dark: string }
@@ -123,18 +126,28 @@ export function barCells(
   return cells
 }
 
-export type CacheLeft = { remainingMs: number; ttlMs: number }
+export type CacheLeft = {
+  remainingMs: number
+  ttlMs: number
+  /** Keep-warm requests since the last prompt, of the limit; absent when the setting is off. */
+  extends?: { used: number; limit: number }
+}
 
-/** The cache countdown: green, yellow, orange, red as its lifetime runs out. */
+/**
+ * The cache countdown: green, yellow, orange, red as its lifetime runs
+ * out, then how many times the mod has renewed it since the last prompt.
+ */
 export function cacheText(cache: CacheLeft): { text: string; color?: string } {
+  const kept = cache.extends
+
   if (cache.remainingMs <= 0) {
-    return { text: 'cache cold' }
+    return { text: kept !== undefined && kept.used > 0 ? `cache cold (renewed ${kept.used} of ${kept.limit})` : 'cache cold' }
   }
 
   const share = cache.ttlMs > 0 ? cache.remainingMs / cache.ttlMs : 0
   const color = share > 0.5 ? '#1baf7a' : share > 0.25 ? '#eda100' : share > 0.1 ? '#eb6834' : '#d63c3c'
 
-  return { text: `cache warm ${countdown(cache.remainingMs)}`, color }
+  return { text: `cache warm ${countdown(cache.remainingMs)}` + (kept === undefined ? '' : ` · renewed ${kept.used} of ${kept.limit}`), color }
 }
 
 /**
@@ -207,12 +220,27 @@ export type BandView = {
   pricesAsOf: string
   /** The viewer page: a link on surfaces that draw links, else its path. */
   viewer?: { href: string; path: string }
+  /** Keep-warm is off and the person has not said no: offer it, with this many renewals. */
+  offer?: { count: number }
 }
 
 export type BandActions = {
   hide: () => void
   show: () => void
   setUnit: (unit: Unit) => void
+  enableKeepWarm: () => void
+  declineKeepWarm: () => void
+}
+
+/** The cells the offer's two buttons take beside its sentence. */
+const OFFER_BUTTONS = 26
+
+/** The offer to keep the cache warm, shortened where the full sentence does not fit. */
+export function offerLine(count: number, columns: number): string {
+  const full = `Keep the cache warm while you are away? Up to ${count} small requests after your last prompt, each a cache read, so coming back does not write the context again.`
+  const short = `Keep the cache warm while you are away? Up to ${count} small requests after your last prompt.`
+
+  return full.length + OFFER_BUTTONS <= columns ? full : short
 }
 
 /** The other two views' buttons, keyed by view. */
@@ -343,16 +371,19 @@ export function drawBand(
   const contextText = context === undefined ? undefined : contextLine(context, view.columns)
   const hasRequests = shown.some(row => row.requests !== undefined)
   const missed = shown.filter(row => (row.cacheLost ?? 0) > 0)
+  const hasCacheRow = missed.length > 0 || shown.some(row => (row.cacheKept ?? 0) > 0)
   const legendText = legend.map(segment => `■ ${segment.label}  `).join('') + `list prices of ${view.pricesAsOf}`
   const linkIntro = view.columns >= 70 ? 'Every prompt, request, context and tool in detail: ' : 'Details: '
+  const offerText = view.offer === undefined ? undefined : offerLine(view.offer.count, view.columns)
   const rowsBeside =
     titleRows +
     (preloaded === undefined ? 0 : rowsFor(preloaded.length, view.columns)) +
     2 +
     (hasRequests ? 1 : 0) +
-    (missed.length > 0 ? 1 : 0) +
+    (hasCacheRow ? 1 : 0) +
     (hasOver ? 1 : 0) +
     (contextText === undefined ? 0 : rowsFor(contextText.length, view.columns)) +
+    (offerText === undefined ? 0 : rowsFor(offerText.length + OFFER_BUTTONS, view.columns)) +
     rowsFor(legendText.length, view.columns) +
     (view.viewer === undefined ? 0 : 1)
   const height = Math.min(MAX_BAR_ROWS, view.maxRows - rowsBeside)
@@ -440,18 +471,22 @@ export function drawBand(
           {' '.repeat(AXIS) + shown.map(row => padded(requestLabel(row.requests))).join('')}
         </Text>
       ) : null}
-      {missed.length > 0 ? (
+      {hasCacheRow ? (
         <Box flexDirection="row">
           <Text dimColor mono>
-            {'missed'.padStart(AXIS - 2) + '  '}
+            {(missed.length > 0 ? 'missed' : 'kept').padStart(AXIS - 2) + '  '}
           </Text>
           {shown.map(row =>
-            row.cacheLost === undefined ? (
-              <Text mono>{' '.repeat(COLUMN)}</Text>
-            ) : (
+            row.cacheLost !== undefined ? (
               <Text mono color={MISS_COLOR}>
                 {padded(`✗ ${tokensShort(row.cacheLost)}`)}
               </Text>
+            ) : row.cacheKept !== undefined ? (
+              <Text mono color={KEPT_COLOR}>
+                {padded(`✓ ${tokensShort(row.cacheKept)}`)}
+              </Text>
+            ) : (
+              <Text mono>{' '.repeat(COLUMN)}</Text>
             ),
           )}
         </Box>
@@ -463,6 +498,14 @@ export function drawBand(
         </Text>
       ) : null}
       {contextText === undefined ? null : <Text dimColor>{contextText}</Text>}
+      {offerText === undefined ? null : (
+        <Box flexDirection="row" flexWrap="wrap">
+          <Text>{offerText} </Text>
+          <Button key="keepwarm-on" label="Turn on" onPress={actions.enableKeepWarm} />
+          <Text> </Text>
+          <Button key="keepwarm-no" label="No thanks" onPress={actions.declineKeepWarm} />
+        </Box>
+      )}
       <Box flexDirection="row" flexWrap="wrap">
         {legend.flatMap(segment => [
           <Text color={colorOf(segment.key, view.isLight)}>■</Text>,

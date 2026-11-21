@@ -11,21 +11,26 @@ import { readTitle, readTranscript, sizeOf, slashes } from './io'
 import type { Host } from './io'
 import { Logbook } from './logbook'
 import type { Ports } from './ports'
-import { buildCompactRow, buildContextRow, buildPromptRow, buildRequestRows, labelOf, preloadedOf } from './rows'
+import { costParts, total } from './pricing'
+import { buildCompactRow, buildContextRow, buildKeepWarmRow, buildPromptRow, buildRequestRows, labelOf, preloadedOf } from './rows'
 import type { Row } from './rows'
-import { FIVE_MINUTES, MAX_ROWS, ONE_HOUR, initialCache } from './state'
+import { tokensShort } from './format'
+import { FIVE_MINUTES, KEEP_WARM_ON, MAX_ROWS, ONE_HOUR, initialCache } from './state'
 import { MIN_CACHE_LOST, cacheLostOf, cachedAfter, contextOf, mergeTools, noTokens, priceStep, tokenParts, tokenTotal } from './steps'
 import type { CharCounts, Step, ToolStat } from './steps'
 import { Agents, priceAgents, summarise } from './subagents'
 import { matchSteps } from './transcript'
 import type { TranscriptEntry } from './transcript'
-import type { CostRow } from '../types'
+import { WARM_PROMPT, isWarmDue, warmOutcome, warmedClock } from './warm'
+import type { CacheClock, CostRow } from '../types'
 
 export type Config = {
   recordRequests: boolean
   includePromptText: boolean
   /** Empty: `<claudeDir>/token-usage-anatomy`. */
   logDir: string
+  /** Keep-warm requests after the last prompt; 0 sends none. */
+  keepWarm: number
 }
 
 type Turn = {
@@ -37,7 +42,13 @@ type Turn = {
   steps: Step[]
   tools: Record<string, ToolStat>
   idleBeforeMs?: number
+  /** Keep-warm requests sent since the prompt before. */
+  keepWarm?: KeepWarmSum
+  /** What the first request read from a cache kept warm past its lifetime. */
+  cacheKept?: number
 }
+
+type KeepWarmSum = { requests: number; cacheReadTokens: number; costUsd: number }
 
 type Context = { ports: Ports; host: Host; logbook: Logbook }
 
@@ -93,7 +104,13 @@ export class Recorder {
   private turn: Turn | undefined
   private readonly agents = new Agents()
   private lastRequestEndAt: number | undefined
+  /** When the main loop's last request was sent: the cache's lifetime runs from then. */
+  private lastRequestAt: number | undefined
   private hasCompacted = false
+  private isWarming = false
+  private hasHinted = false
+  /** Keep-warm requests since the last prompt, for that prompt's row. */
+  private warmed: KeepWarmSum | undefined
   private pendingTranscript: string | undefined
 
   constructor(private readonly config: Config) {}
@@ -190,8 +207,8 @@ export class Recorder {
     const usage = result.usage
     const tokens = tokensOf(usage)
     const agent = e.agentId === undefined ? undefined : this.agents.get(e.agentId)
-    const previousCached =
-      agent !== undefined ? agent.cachedTokens : this.context === undefined ? undefined : (await this.context.ports.state.cache.get()).cachedTokens
+    const cacheBefore = agent !== undefined || this.context === undefined ? undefined : await this.context.ports.state.cache.get()
+    const previousCached = agent !== undefined ? agent.cachedTokens : cacheBefore?.cachedTokens
     const cacheLost = usage === null ? 0 : cacheLostOf(previousCached, tokens)
     const step: Step = {
       index: e.index,
@@ -230,19 +247,106 @@ export class Recorder {
       return
     }
 
-    if (turn.steps.length === 0 && this.lastRequestEndAt !== undefined) {
-      turn.idleBeforeMs = Math.max(0, startedAt - this.lastRequestEndAt)
+    if (turn.steps.length === 0) {
+      if (this.lastRequestEndAt !== undefined) {
+        turn.idleBeforeMs = Math.max(0, startedAt - this.lastRequestEndAt)
+      }
+
+      turn.keepWarm = this.warmed
+      this.warmed = undefined
+
+      // Sent after the cache's own lifetime had run out, and it still read
+      // the cache: keep-warm requests held it.
+      if (usage !== null && !step.isCold && cacheBefore?.keptFrom !== undefined && startedAt > cacheBefore.keptFrom) {
+        turn.cacheKept = Math.min(tokens.cacheReadTokens, previousCached ?? tokens.cacheReadTokens)
+      }
     }
 
     turn.steps.push(step)
 
     if (usage !== null) {
       this.lastRequestEndAt = endedAt
+      this.lastRequestAt = startedAt
 
-      // Any cache read or write keeps the entry alive for another lifetime.
+      // Any cache read or write keeps the entry alive for another lifetime,
+      // counted from when the request was sent. The person is back, so the
+      // keep-warm requests start over.
       if (this.context !== undefined && (tokens.cacheReadTokens > 0 || tokens.cacheCreationTokens > 0)) {
-        await this.context.ports.state.cache.set(cache => ({ ...cache, expiresAt: endedAt + cache.ttlMs, now: endedAt }))
+        const model = await this.context.ports.session.model()
+        await this.context.ports.state.cache.set(cache => ({
+          ...cache,
+          expiresAt: startedAt + cache.ttlMs,
+          now: endedAt,
+          model,
+          extends: 0,
+          keptFrom: undefined,
+        }))
       }
+    }
+  }
+
+  /**
+   * Each second between prompts: when the cache is about to lapse and the
+   * limit allows, send the main loop's last request again with one short
+   * question, which reads the cache and renews it. Never for a subagent's
+   * cache, never while a turn runs, never where nobody is looking.
+   */
+  async keepWarm(now: number, cache: CacheClock): Promise<void> {
+    const limit = this.config.keepWarm
+
+    if (this.context === undefined || this.isWarming || this.turn !== undefined || !isWarmDue(now, cache, limit)) {
+      return
+    }
+
+    const { ports, logbook } = this.context
+    this.isWarming = true
+
+    try {
+      // After /model the cache is another model's: a request now would pay
+      // for the whole conversation, which is the cost this is here to avoid.
+      if (!(await ports.session.isAttended()) || (cache.model !== undefined && cache.model !== (await ports.session.model()))) {
+        return
+      }
+
+      const sentAt = await ports.now()
+      const result = await ports.fork(WARM_PROMPT)
+      const usage = 'usage' in result ? result.usage : undefined
+      const tokens = usage === undefined ? undefined : tokensOf(usage)
+      const outcome = warmOutcome(cache.cachedTokens, tokens)
+      const model = await ports.session.model()
+      const costUsd = tokens === undefined ? 0 : total(costParts(tokens, model))
+      const wroteCache = (tokens?.cacheCreationTokens ?? 0) >= MIN_CACHE_LOST
+
+      // A prompt sent meanwhile has set the clock itself: leave it alone.
+      await ports.state.cache.set(current =>
+        current.expiresAt === cache.expiresAt ? warmedClock(current, outcome, sentAt, limit, wroteCache) : current,
+      )
+
+      if (tokens !== undefined && contextOf(tokens) > 0) {
+        const sum = this.warmed ?? { requests: 0, cacheReadTokens: 0, costUsd: 0 }
+        this.warmed = {
+          requests: sum.requests + 1,
+          cacheReadTokens: sum.cacheReadTokens + tokens.cacheReadTokens,
+          costUsd: sum.costUsd + costUsd,
+        }
+      }
+
+      const row = buildKeepWarmRow({
+        at: iso(sentAt),
+        promptNo: await ports.state.promptNo.get(),
+        model,
+        outcome,
+        reason: result.isAnswered ? undefined : result.reason,
+        extend: (cache.extends ?? 0) + 1,
+        limit,
+        ttlMs: cache.ttlMs,
+        tokens: tokens ?? noTokens(),
+        costUsd,
+      })
+      const sessionId = await ports.session.id()
+      void logbook.enqueue('write a keep-warm request', () => logbook.append(sessionId, [row]))
+    } finally {
+      this.isWarming = false
     }
   }
 
@@ -266,6 +370,9 @@ export class Recorder {
 
     this.hasCompacted = true
     const { ports, logbook } = this.context
+    // The conversation was rewritten: what the cache holds no longer starts
+    // the next request, so there is nothing to count down or keep warm.
+    await ports.state.cache.set(cache => ({ ...cache, expiresAt: null, extends: 0, keptFrom: undefined }))
     const at = iso(await ports.now())
     const model = await ports.session.model()
     const sessionId = await ports.session.id()
@@ -379,6 +486,8 @@ export class Recorder {
       fallbackUsage: e.usage,
       tools: turn.tools,
       idleBeforeMs: turn.idleBeforeMs,
+      keepWarm: turn.keepWarm,
+      cacheKeptTokens: turn.cacheKept,
       transcriptRequests: priced.filter(step => step.isInTranscript).length,
       subagents,
       engine: {
@@ -407,6 +516,10 @@ export class Recorder {
 
     if (cacheLost > 0) {
       bar.cacheLost = cacheLost
+    }
+
+    if (turn.cacheKept !== undefined && turn.cacheKept > 0) {
+      bar.cacheKept = turn.cacheKept
     }
     // The status line's figure, else what the last request was sent.
     const lastStep = priced.at(-1)
@@ -441,13 +554,36 @@ export class Recorder {
     // 1-hour write is seen it stays 5 minutes, so a cold cache never shows warm.
     const known = priced.filter(step => step.isInTranscript && step.tokens.cacheCreationTokens > 0)
 
-    if (known.length > 0 && this.lastRequestEndAt !== undefined) {
+    if (known.length > 0 && this.lastRequestAt !== undefined) {
       const ttlMs = known.some(step => step.cacheWrite1hTokens > 0) ? ONE_HOUR : FIVE_MINUTES
-      const endedAt = this.lastRequestEndAt
-      await ports.state.cache.set(cache => ({ ...cache, ttlMs, expiresAt: endedAt + ttlMs }))
+      const sentAt = this.lastRequestAt
+      // A keep-warm request since then has moved the clock on already.
+      await ports.state.cache.set(cache =>
+        (cache.extends ?? 0) > 0 ? { ...cache, ttlMs, isTtlKnown: true } : { ...cache, ttlMs, isTtlKnown: true, expiresAt: sentAt + ttlMs },
+      )
     }
 
-    // 7. A snapshot of the context window now and then.
+    // 7. Once a session, where a pause cost a rewrite and keep-warm is off
+    // and not declined: say what it cost and how to avoid it.
+    const first = priced[0]
+
+    if (
+      !this.hasHinted &&
+      this.config.keepWarm === 0 &&
+      first !== undefined &&
+      first.isCold &&
+      turn.idleBeforeMs !== undefined &&
+      turn.idleBeforeMs > (await ports.state.cache.get()).ttlMs &&
+      (await ports.state.offer.get()) === 'open'
+    ) {
+      this.hasHinted = true
+      ports.toast(
+        `The cache went cold while you were away: this prompt sent ${tokensShort(first.cacheLost)} tokens again. ` +
+          `/token-anatomy keepwarm on renews it up to ${KEEP_WARM_ON} times after each prompt.`,
+      )
+    }
+
+    // 8. A snapshot of the context window now and then.
     if (promptNo === 1 || promptNo % 10 === 0 || this.hasCompacted) {
       this.hasCompacted = false
       await this.snapshot(promptNo)
@@ -508,6 +644,8 @@ export class Recorder {
     this.turn = undefined
     this.agents.clear()
     this.lastRequestEndAt = undefined
+    this.lastRequestAt = undefined
+    this.warmed = undefined
     this.hasCompacted = false
 
     if (this.context === undefined) {

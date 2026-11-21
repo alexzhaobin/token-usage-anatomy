@@ -141,6 +141,9 @@ const segment2 = jsonl([
     estSubagentUsd: 0.01,
   }),
   { kind: 'compact', at: '2026-01-02T03:31:00.000Z', trigger: 'auto', tokensBefore: 180_000, tokensAfter: 30_000 },
+  // Two renewals before prompt 4, which then read what they kept.
+  { kind: 'keepwarm', at: '2026-01-02T03:35:00.000Z', promptNo: 3, model: 'claude-opus-5-5', outcome: 'extended', extend: 1, limit: 2, ttlMs: 3_600_000, inputTokens: 30, cacheReadTokens: 30_000, cacheCreationTokens: 0, outputTokens: 4, estCostUsd: 0.006 },
+  { kind: 'keepwarm', at: '2026-01-02T03:36:00.000Z', promptNo: 3, model: 'claude-opus-5-5', outcome: 'extended', extend: 2, limit: 2, ttlMs: 3_600_000, inputTokens: 30, cacheReadTokens: 30_000, cacheCreationTokens: 0, outputTokens: 4, estCostUsd: 0.006 },
   { kind: 'context', at: '2026-01-02T03:31:01.000Z', promptNo: 3, model: 'claude-opus-5-5', totalTokens: 30_000, maxTokens: 0, preloadedTokens: 0, categories: [{ name: 'Messages', tokens: 30_000, kind: 'used' }] },
   prompt(4, '2026-01-02T03:40:00.000Z', {
     // Its last three requests, the first just after the compaction.
@@ -150,6 +153,7 @@ const segment2 = jsonl([
       [10, 1_000, 31_000, 500, 150, 1, 0, 0.05, 0, 4_000, 0, 0, 0],
     ],
     requests: 200_000, contextByStep: huge, peakContextTokens: 0,
+    keepWarmRequests: 2, keepWarmCacheReadTokens: 60_000, keepWarmCostUsd: 0.012, cacheKeptTokens: 30_000,
   }),
   { schema: 'token-usage-anatomy/2', kind: 'prompt', at: '2026-01-02T03:50:00.000Z', promptNo: 5 },
   '{not json',
@@ -339,6 +343,7 @@ try {
 
   const insights = await cdp.eval(`document.getElementById('insights')?.innerText || ''`)
   check('insights: the cold cache, from the rows', /went cold 1 time \(prompt #3\)/.test(insights) && /after a pause longer than the cache lasts \(1 hour\)/.test(insights), insights)
+  check('insights: the cache renewed, and what the renewals kept', /renewed 2 times while no prompt was running, re-reading 60k tokens \(about \$0\.012 at API list prices\)/.test(insights) && /Prompt #4 came back after the cache would have gone cold and read 30k tokens/.test(insights), insights)
   // Misses come from the request lists: #3 read 20k of the 67k #2 left cached.
   // #4's list starts mid-prompt, so it cannot be told and is not marked.
   const marks = await cdp.eval(`(() => {

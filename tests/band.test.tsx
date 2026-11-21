@@ -94,6 +94,15 @@ describe('bars', () => {
     expect(cacheText({ remainingMs: 0, ttlMs: 300_000 })).toEqual({ text: 'cache cold' })
   })
 
+  test('the countdown says how often the cache was renewed, when the setting is on', () => {
+    const extended = { used: 1, limit: 2 }
+
+    expect(cacheText({ remainingMs: 200_000, ttlMs: 300_000, extends: extended }).text).toBe('cache warm 3:20 · renewed 1 of 2')
+    expect(cacheText({ remainingMs: 200_000, ttlMs: 300_000, extends: { used: 0, limit: 2 } }).text).toBe('cache warm 3:20 · renewed 0 of 2')
+    expect(cacheText({ remainingMs: 0, ttlMs: 300_000, extends: { used: 2, limit: 2 } }).text).toBe('cache cold (renewed 2 of 2)')
+    expect(cacheText({ remainingMs: 0, ttlMs: 300_000, extends: { used: 0, limit: 2 } }).text).toBe('cache cold')
+  })
+
   test('the preloaded line counts what does not fit instead of cutting it', () => {
     const preloaded = {
       tokens: 19_700,
@@ -262,6 +271,15 @@ describe('the band', () => {
     await ui.unmount()
   })
 
+  test('a cache kept warm past its lifetime is marked under the prompt that read it', async ($, on) => {
+    seed(on, { ...BASE, rows: { shape: 'rows-1', value: [ROWS[0], ROWS[1], { ...ROWS[2], cacheKept: 88_000 }] } })
+    const ui = await $.ui.mount({ ...BAND(), surface: 'terminal' })
+
+    expect((await ui.find({ type: 'Text', text: /kept/ }))?.text).toBe('  kept  ')
+    expect((await ui.find({ type: 'Text', text: /✓/ }))?.text).toBe('✓ 88k    ')
+    await ui.unmount()
+  })
+
   test('no misses, no missed row', async ($, on) => {
     seed(on, BASE)
     const ui = await $.ui.mount({ ...BAND(), surface: 'terminal' })
@@ -325,7 +343,7 @@ describe('/token-anatomy', () => {
     expect((await $.command.run(run('show'))).text).toBe(
       'Token chart on: it appears above the prompt after your first prompt.',
     )
-    expect((await $.command.run(run('sideways'))).text).toBe('Usage: /token-anatomy [show|hide|open]')
+    expect((await $.command.run(run('sideways'))).text).toBe('Usage: /token-anatomy [show|hide|open|keepwarm [on|off|0-12]]')
   })
 
   test('where no surface draws the band, show opens a pane', async ($, on) => {

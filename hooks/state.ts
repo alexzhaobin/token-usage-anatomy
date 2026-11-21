@@ -12,3 +12,10 @@ export const ONE_HOUR = 60 * 60 * 1000
 
 /** Before the first request: no expiry, and the shorter lifetime, so it errs cold. */
 export const initialCache: CacheClock = { expiresAt: null, ttlMs: FIVE_MINUTES, now: 0 }
+
+/** Keep-warm requests after the last prompt: none until the person turns them on. */
+export const DEFAULT_KEEP_WARM = 0
+/** How many the offer and `/token-anatomy keepwarm on` turn on. */
+export const KEEP_WARM_ON = 2
+/** The most the setting allows: a forgotten session stops costing after this many. */
+export const MAX_KEEP_WARM = 12

@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for helping. This mod runs inside other people's Claude Code sessions, so the bar is: it never breaks a session, never sends anything anywhere, and every number it shows can be traced to a recorded row.
+Thank you for helping. This mod runs inside other people's Claude Code sessions, so the bar is: it never breaks a session, sends nothing but the keep-warm request, spends no tokens it does not show, and every number it shows can be traced to a recorded row.
 
 ## Run it from your clone
 
@@ -34,6 +34,7 @@ Read what `validate` prints under `hooks:` and `calls:`. A new hook, `$` call, e
 | `hooks/recorder.ts` | What happens over a session: turns, steps, tools, subagents, compaction, and writing each prompt's rows |
 | `hooks/transcript.ts`, `hooks/io.ts` | Reading the transcript, directly or through `scripts/io.sh` / `scripts/io.ps1` past 4 MiB |
 | `hooks/steps.ts`, `hooks/subagents.ts`, `hooks/rows.ts` | Pricing each request and building the log rows |
+| `hooks/warm.ts` | Keeping the cache warm: when a renewal is due, how it went, and the cache clock after it |
 | `hooks/prices.ts`, `hooks/pricing.ts` | The dated price table (data only) and the arithmetic over it |
 | `hooks/logbook.ts` | The log folder: appending, segments, the viewer's data copies, the index |
 | `hooks/band.tsx`, `hooks/format.ts`, `hooks/theme.ts` | The chart above the prompt |
@@ -43,7 +44,8 @@ Read what `validate` prints under `hooks:` and `calls:`. A new hook, `$` call, e
 ### Rules the code keeps
 
 - **Every hook catches its own errors.** Wrap new work in `try`/`catch` (or `.catch(($, e, next) => next(e))` on a gating hook) and log failures with `$.ui.log(..., { to: 'debug' })`. A failure in the mod must never reach the session.
-- **No network, no telemetry**, and no writes outside the log folder.
+- **No network, no telemetry**, and no writes outside the log folder. The one request the mod causes is the keep-warm one, through `$.model.fork`, and only after the person turned it on. Anything that spends tokens is off by default, and needs an issue first, a row in the log and a line in the README.
+- **Never spend on a guess.** A keep-warm request goes out only when what it saves is known: the cache's lifetime read from the transcript, the cache not yet lapsed, the model unchanged.
 - **Privacy**: tool results are measured, never stored. Prompt text is written unless `includePromptText` is turned off.
 - **No runtime dependencies**, no lockfile, readable unminified source, PNG for images. `scripts/check-files.mjs` enforces the plugin directory's rules.
 - **Cross-platform**: anything that touches paths or runs a process works on macOS, Linux and Windows. Pass paths as arguments, never inside a command string.

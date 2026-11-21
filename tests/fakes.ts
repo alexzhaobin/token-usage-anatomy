@@ -1,7 +1,7 @@
 // In-memory stand-ins for the ports (see hooks/ports.ts), so the log folder,
 // the transcript reader and the recorder can be tested without Claude Code.
 
-import type { FsEntry, FsStat, ProcessRunInit, ProcessRunResult, SessionUsage } from 'claude-code'
+import type { FsEntry, FsStat, ModelForkResult, ProcessRunInit, ProcessRunResult, SessionUsage } from 'claude-code'
 
 import type { Host } from '../hooks/io'
 import type { Cell, Ports } from '../hooks/ports'
@@ -44,11 +44,17 @@ export type FakeWorld = {
   runs: Array<{ argv: readonly string[]; init?: ProcessRunInit }>
   store: Map<string, unknown>
   logs: string[]
+  toasts: string[]
   /** Makes `$.process.run` fail, as where no process can be run. */
   noProcess: boolean
   /** Answers the helper's `assistant` command. */
   assistantOutput: string
   usage: SessionUsage
+  /** A person can see the session. */
+  isAttended: boolean
+  /** Every keep-warm request's prompt, and what each is answered. */
+  forks: string[]
+  forkResult: ModelForkResult
   state: ReturnType<typeof cells>
 }
 
@@ -59,6 +65,7 @@ const cells = () => ({
   transcriptPath: cell<string | null>(null),
   cache: cell(initialCache),
   preloaded: cell<Preloaded | null>(null),
+  offer: cell<'open' | 'closed'>('open'),
 })
 
 export function fakeWorld(): FakeWorld {
@@ -69,9 +76,13 @@ export function fakeWorld(): FakeWorld {
     runs: [],
     store: new Map(),
     logs: [],
+    toasts: [],
     noProcess: false,
     assistantOutput: '',
     usage: { startedAt: 0, context: { tokens: 0, window: 1_000_000 }, rateLimits: [], cost: { usd: 0 } },
+    isAttended: true,
+    forks: [],
+    forkResult: { isAnswered: false, reason: 'nothing-to-fork' },
     state: cells(),
     ports: undefined as unknown as Ports,
   }
@@ -112,6 +123,7 @@ export function fakeWorld(): FakeWorld {
     now: async () => (clock += 1),
     sleep: async () => {},
     debug: text => void world.logs.push(text),
+    toast: text => void world.toasts.push(text),
     fs: {
       readText: async path => {
         const file = world.files.get(path)
@@ -167,6 +179,12 @@ export function fakeWorld(): FakeWorld {
       model: async () => 'claude-opus-5-5',
       usage: async () => world.usage,
       breakdown: async () => world.usage,
+      isAttended: async () => world.isAttended,
+    },
+    fork: async prompt => {
+      world.forks.push(prompt)
+
+      return world.forkResult
     },
     agents: async () => [],
     state: world.state,

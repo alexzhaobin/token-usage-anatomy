@@ -53,6 +53,11 @@ export type CostRow = {
    * had cached that had to be sent again. Absent when the cache held.
    */
   cacheLost?: number
+  /**
+   * Tokens the prompt read from a cache that keep-warm requests had held
+   * past its lifetime, where it would otherwise have written them again.
+   */
+  cacheKept?: number
 }
 
 /** When the prompt cache goes cold, for the countdown. */
@@ -65,6 +70,14 @@ export type CacheClock = {
   now: number
   /** What the last main-loop request left in the cache, to tell a miss in the next. */
   cachedTokens?: number
+  /** The lifetime was read off the transcript; until then it is a guess, and nothing is spent on it. */
+  isTtlKnown?: boolean
+  /** The session's model when the main loop last sent a request: a cache is one model's. */
+  model?: string
+  /** Keep-warm requests sent since the last request of the main loop. */
+  extends?: number
+  /** When the cache would have gone cold had it not been kept warm; absent until it is. */
+  keptFrom?: number
 }
 
 /** One category of the context window filled before the first prompt. */
@@ -99,6 +112,11 @@ declare module 'claude-code' {
       isHidden: boolean
       /** The terminal's theme is light. */
       isLight: boolean
+      /**
+       * Whether the band still offers to keep the cache warm: `open` until the
+       * person turns it on or says no (a no is kept between sessions).
+       */
+      offer: 'open' | 'closed'
       /** What the band's bars measure: new tokens (the default), cache reads alone, or dollars. */
       unit: 'tokens' | 'cacheRead' | 'usd'
     }

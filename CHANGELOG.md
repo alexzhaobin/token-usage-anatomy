@@ -4,6 +4,20 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- Keeping the cache warm, off until you turn it on: just before the prompt cache lapses, the mod has Claude Code send one small request that reads it, which renews it for another lifetime, so the next prompt does not write the whole context again. The new `keepWarm` setting takes 0 (off, the default) to 12. Only for the main conversation, never for a subagent, never while a prompt runs, never in a session nobody is looking at, never after `/model` or a compaction, and never once the cache has already lapsed.
+- Three ways to turn it on: an offer in the chart with Turn on and No thanks buttons (a no is remembered), `/token-anatomy keepwarm [on|off|0-12]`, or the setting. While it is off, the first pause in a session that costs a rewrite gets a short notice naming the command.
+- The countdown shows the renewals (`cache warm 58:12 · renewed 1 of 2`), and a green ✓ under a bar marks a prompt that read a cache the renewals had kept.
+- Log: a `keepwarm` row for every renewal, with its tokens, price and outcome (`extended`, `missed` or `failed`). Prompt rows gain `keepWarmRequests`, `keepWarmCacheReadTokens`, `keepWarmCostUsd` and `cacheKeptTokens`. The renewals' price is taken out of "unattributed".
+- Viewer: a finding for what the renewals took and what they spared.
+
+### Changed
+
+- The cache countdown runs from when the last request was sent, not from when its answer ended: the cache's lifetime starts when it is read, so after a long answer the old countdown ran late.
+- After a compaction the countdown is hidden until the next request, since what the cache held no longer starts the conversation.
+- The README no longer says the mod never sends anything: once you turn keep-warm on, it causes that one request, through Claude Code's own connection to the session's model. Nothing goes anywhere else.
+
 ## [0.2.0] - 2026-11-21
 
 ### Added
