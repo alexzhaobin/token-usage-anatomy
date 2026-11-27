@@ -432,6 +432,12 @@ describe('cache misses', () => {
   })
 })
 
+/**
+ * For a test that lets hours of the countdown's one-second ticks go by: more
+ * than the 5 seconds a test gets otherwise, which a slow machine runs out of.
+ */
+const LONG = { timeoutMs: 30_000 }
+
 /** The clock an hour at a time: an advance resolves at most 10,000 waits, and the countdown ticks every second. */
 async function hours(world: World, count: number): Promise<void> {
   for (let hour = 0; hour < count; hour += 1) {
@@ -442,7 +448,7 @@ async function hours(world: World, count: number): Promise<void> {
 describe('keeping the cache warm', () => {
   const HOUR = 3_600_000
   /** The setting turned on, as the offer or /token-anatomy keepwarm on leaves it. */
-  const ON = { options: { keepWarm: 2 } }
+  const ON = { options: { keepWarm: 2 }, ...LONG }
   const keepWarmRows = (world: World) => rowsOf(world).filter(row => row.kind === 'keepwarm')
 
   /** One answered prompt whose transcript shows a 1-hour cache write: 7,000 tokens cached. */
@@ -610,7 +616,7 @@ describe('keeping the cache warm', () => {
   } as const
   const OFFER = { type: 'Text', text: /Keep the cache warm while you are away\?/ } as const
 
-  test('off until turned on: nothing is sent, and the band offers it', async ($, on) => {
+  test('off until turned on: nothing is sent, and the band offers it', LONG, async ($, on) => {
     const world = standIn(on)
     const changes = settingRow(on)
     await firstPrompt($, on, world)
@@ -635,7 +641,7 @@ describe('keeping the cache warm', () => {
     expect(world.forks).toBe(1)
   })
 
-  test('where /config lists no row for the setting, the choice is kept in the store for every later session', async ($, on) => {
+  test('where /config lists no row for the setting, the choice is kept in the store for every later session', LONG, async ($, on) => {
     const world = standIn(on)
     await firstPrompt($, on, world)
     const run = (args: string) =>
@@ -656,7 +662,7 @@ describe('keeping the cache warm', () => {
     expect(world.store.get('keepWarmOfferAt')).toBe(world.clock.now())
   })
 
-  test('a session that starts with the choice in the store has it on', async ($, on) => {
+  test('a session that starts with the choice in the store has it on', LONG, async ($, on) => {
     const world = standIn(on)
     world.store.set('keepWarm', 2)
     await firstPrompt($, on, world)
@@ -665,7 +671,7 @@ describe('keeping the cache warm', () => {
     expect(world.forks).toBe(1)
   })
 
-  test('a no to the offer is kept, and nothing is sent', async ($, on) => {
+  test('a no to the offer is kept, and nothing is sent', LONG, async ($, on) => {
     const world = standIn(on)
     const changes = settingRow(on)
     await firstPrompt($, on, world)
@@ -681,7 +687,7 @@ describe('keeping the cache warm', () => {
     expect(world.forks).toBe(0)
   })
 
-  test('a day after a no, the offer is made again, in a session that is still open too', async ($, on) => {
+  test('a day after a no, the offer is made again, in a session that is still open too', LONG, async ($, on) => {
     const world = standIn(on)
     // The no was 23 hours before this session started.
     world.store.set('keepWarmOfferAt', START - 23 * HOUR)
@@ -711,7 +717,7 @@ describe('keeping the cache warm', () => {
     expect(world.forks).toBe(0)
   })
 
-  test('a session that starts more than a day after a no offers it again', async ($, on) => {
+  test('a session that starts more than a day after a no offers it again', LONG, async ($, on) => {
     const world = standIn(on)
     world.store.set('keepWarmOfferAt', START - 25 * HOUR)
     await firstPrompt($, on, world)
@@ -721,7 +727,7 @@ describe('keeping the cache warm', () => {
     await ui.unmount()
   })
 
-  test('a switch on the viewer page turns it on in an open session, and the page is told', async ($, on) => {
+  test('a switch on the viewer page turns it on in an open session, and the page is told', LONG, async ($, on) => {
     const world = standIn(on)
     await firstPrompt($, on, world)
     await until(() => world.files.has(`${DIR}/settings.js`))
@@ -749,7 +755,7 @@ describe('keeping the cache warm', () => {
     expect(world.forks).toBe(1)
   })
 
-  test('a request an earlier session took is not taken again', async ($, on) => {
+  test('a request an earlier session took is not taken again', LONG, async ($, on) => {
     const world = standIn(on)
     // Turned on from the page, then off again by command: the file is still there.
     world.store.set('settingsRequestAt', 1_700_000_000_000)
@@ -783,7 +789,7 @@ describe('keeping the cache warm', () => {
     expect(world.store.get('keepWarmOfferAt')).toBe(world.clock.now())
   })
 
-  test('off, a pause that cost a rewrite is said once, with the way to avoid it', async ($, on) => {
+  test('off, a pause that cost a rewrite is said once, with the way to avoid it', LONG, async ($, on) => {
     const world = standIn(on)
     const toasts = world.toasts
     await firstPrompt($, on, world)
@@ -942,7 +948,7 @@ describe('a handoff prompt for a new chat', () => {
     await ui.unmount()
   })
 
-  test('with keep-warm on too, it is written after the renewals are used up', { options: { keepWarm: 2, autoHandoff: true } }, async ($, on) => {
+  test('with keep-warm on too, it is written after the renewals are used up', { options: { keepWarm: 2, autoHandoff: true }, ...LONG }, async ($, on) => {
     const world = standIn(on)
     await longSession($, on, world)
 
@@ -971,7 +977,7 @@ describe('a handoff prompt for a new chat', () => {
     await ui.unmount()
   })
 
-  test('turned on, it is written just before the cache lapses, and that is the only request', { options: { autoHandoff: true } }, async ($, on) => {
+  test('turned on, it is written just before the cache lapses, and that is the only request', { options: { autoHandoff: true }, ...LONG }, async ($, on) => {
     const world = standIn(on)
     await longSession($, on, world)
 
@@ -988,7 +994,7 @@ describe('a handoff prompt for a new chat', () => {
     expect([world.forks, world.handoffs]).toEqual([0, 1])
   })
 
-  test('out of the box nothing is ever sent', async ($, on) => {
+  test('out of the box nothing is ever sent', LONG, async ($, on) => {
     const world = standIn(on)
     await longSession($, on, world)
     await hours(world, 3)
@@ -996,7 +1002,7 @@ describe('a handoff prompt for a new chat', () => {
     expect([world.forks, world.handoffs]).toEqual([0, 0])
   })
 
-  test('keep-warm alone writes none', { options: { keepWarm: 1 } }, async ($, on) => {
+  test('keep-warm alone writes none', { options: { keepWarm: 1 }, ...LONG }, async ($, on) => {
     const world = standIn(on)
     await longSession($, on, world)
     await hours(world, 4)
@@ -1004,7 +1010,7 @@ describe('a handoff prompt for a new chat', () => {
     expect([world.forks, world.handoffs]).toEqual([1, 0])
   })
 
-  test('none is written unasked for a context a new chat would barely shrink', { options: { keepWarm: 1, autoHandoff: true } }, async ($, on) => {
+  test('none is written unasked for a context a new chat would barely shrink', { options: { keepWarm: 1, autoHandoff: true }, ...LONG }, async ($, on) => {
     const world = standIn(on)
     await longSession($, on, world, 'terminal', 40_000)
     await hours(world, 4)
@@ -1012,7 +1018,7 @@ describe('a handoff prompt for a new chat', () => {
     expect([world.forks, world.handoffs]).toEqual([1, 0])
   })
 
-  test('off, the chart offers it once keep-warm is answered; Turn on keeps the choice and it runs', async ($, on) => {
+  test('off, the chart offers it once keep-warm is answered; Turn on keeps the choice and it runs', LONG, async ($, on) => {
     const world = standIn(on)
     await longSession($, on, world)
     const ui = await $.ui.mount(BAND)
@@ -1035,7 +1041,7 @@ describe('a handoff prompt for a new chat', () => {
     expect([world.forks, world.handoffs]).toEqual([0, 1])
   })
 
-  test('a no to that offer is kept, and no offer where a handoff would not pay', async ($, on) => {
+  test('a no to that offer is kept, and no offer where a handoff would not pay', LONG, async ($, on) => {
     const world = standIn(on)
     // Keep-warm's offer was answered just before this session.
     world.store.set('keepWarmOfferAt', START)
@@ -1064,7 +1070,7 @@ describe('a handoff prompt for a new chat', () => {
     await ui.unmount()
   })
 
-  test('/token-anatomy autohandoff says where it stands and changes it', async ($, on) => {
+  test('/token-anatomy autohandoff says where it stands and changes it', LONG, async ($, on) => {
     const world = standIn(on)
     await longSession($, on, world)
 
@@ -1079,7 +1085,7 @@ describe('a handoff prompt for a new chat', () => {
     expect(world.handoffs).toBe(0)
   })
 
-  test('a session that starts with the choice in the store has it on', async ($, on) => {
+  test('a session that starts with the choice in the store has it on', LONG, async ($, on) => {
     const world = standIn(on)
     world.store.set('autoHandoff', true)
     await longSession($, on, world)
