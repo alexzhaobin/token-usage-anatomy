@@ -133,9 +133,11 @@ What the hint leaves out: how much the new chat will have to read again (files, 
 
 You can also open or drop `.jsonl` logs on the page, from another machine for example.
 
+![The context size at every model request, dropping at a compaction, and what fills the context window](assets/screenshots/viewer-context.png)
+
 **The Settings button** in the page's header opens a panel with two switches, which turn keep-warm and the automatic handoff on or off for every Claude Code session on the machine. A page opened from disk cannot reach Claude Code, so a switch writes what you asked for to `settings-request.json` in the log folder, and each open session reads that within a few seconds and says so in a notice; with no session open, the next one that starts takes it. The first time, the browser asks you to choose the page's own folder and to allow edits (the page shows the path and copies it for the dialog); on later visits it asks only to confirm. This needs Chrome or Edge. In other browsers the switch copies the command to run in Claude Code instead.
 
-![The context size at every model request, dropping at a compaction, and what fills the context window](assets/screenshots/viewer-context.png)
+![The viewer's Settings panel, opened from the header: keep-warm on and the automatic handoff off, each with a button to change it](assets/screenshots/viewer-settings.png)
 
 ### `/token-anatomy`
 
