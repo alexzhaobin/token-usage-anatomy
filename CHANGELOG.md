@@ -4,6 +4,8 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-27
+
 ### Added
 
 - Keeping the cache warm, off until you turn it on: just before the prompt cache lapses, the mod has Claude Code send one small request that reads it, which renews it for another lifetime, so the next prompt does not write the whole context again. The new `keepWarm` setting takes 0 (off, the default) to 12. Only for the main conversation, never for a subagent, never while a prompt runs, never in a session nobody is looking at, never after `/model` or a compaction, and never once the cache has already lapsed.
@@ -55,6 +57,7 @@ The first release.
 - macOS, Linux and Windows support: transcripts past 4 MiB and log appends go through `scripts/io.sh` or `scripts/io.ps1`.
 - CI on Ubuntu, macOS and Windows: strict validation, unit tests, the plugin directory's file rules, both transcript readers, and the viewer in headless Chrome.
 
-[Unreleased]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.2.0...HEAD
+[Unreleased]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.3.0...HEAD
+[0.3.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.2.0...token-usage-anatomy--v0.3.0
 [0.2.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.1.0...token-usage-anatomy--v0.2.0
 [0.1.0]: https://github.com/alexzhaobin/token-usage-anatomy/releases/tag/token-usage-anatomy--v0.1.0
