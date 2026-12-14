@@ -1140,3 +1140,55 @@ describe('robustness', () => {
     expect(world.logs.some(line => line.includes('write prompt 1 failed'))).toBe(true)
   })
 })
+
+describe('learning from past sessions', () => {
+  const answer = (turnId: string) => ({ turnId, reason: 'answer' as const, answer: '', durationMs: 9, isAborted: false, usage: USAGE_A })
+
+  test('each prompt row counts repeat reads and corrections, and notes a start from a handoff', async ($, on) => {
+    const world = standIn(on)
+    const handoff = 'You are picking up work on the token chart. Goal: count the repeat reads.'
+    world.files.set(`${DIR}/handoffs/old.md`, `${handoff}\n`)
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await $.turn.start({ turnId: 't1', text: `${handoff}\n\nGo on.` })
+    await drain($.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 }))
+    await $.tool.call({ tool: 'Read', file_path: '/w/a.ts' })
+    // The same file and part again: a repeat. Another part of it is not.
+    await $.tool.call({ tool: 'Read', file_path: '/w/a.ts' })
+    await $.tool.call({ tool: 'Read', file_path: '/w/a.ts', offset: 10 })
+    // Changed since: reading it again is no repeat.
+    await $.tool.call({ tool: 'Edit', file_path: '/w/a.ts', old_string: 'a', new_string: 'b' })
+    await $.tool.call({ tool: 'Read', file_path: '/w/a.ts' })
+    await $.turn.complete(answer('t1'))
+    await until(() => promptRows(world).length === 1)
+
+    await $.turn.start({ turnId: 't2', text: 'No, that is the wrong file' })
+    await drain($.turn.step({ turnId: 't2', index: 0, model: 'claude-opus-5-5', messageCount: 3 }))
+    await $.tool.call({ tool: 'Read', file_path: '/w/a.ts' })
+    await $.turn.complete(answer('t2'))
+    await until(() => promptRows(world).length === 2)
+
+    const [first, second] = promptRows(world)
+    expect(first).toMatchObject({ repeatReads: 1, isCorrection: false, fromHandoff: true })
+    expect(second).toMatchObject({ repeatReads: 1, isCorrection: true })
+    expect(second?.fromHandoff).toBeUndefined()
+  })
+
+  test('sums up the other sessions in the log folder in history.json, this one left out', async ($, on) => {
+    const world = standIn(on)
+    world.files.set(
+      `${DIR}/old-1.jsonl`,
+      '{"kind":"context","promptNo":0,"preloadedTokens":20000}\n' +
+        '{"kind":"prompt","promptNo":1,"contextAfterTokens":60000,"requests":4,"repeatReads":0,"isCorrection":false,"reason":"answer"}\n',
+    )
+    world.files.set(LOG, '{"kind":"prompt","promptNo":1,"contextAfterTokens":9000,"requests":1}\n')
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await until(() => world.files.has(`${DIR}/history.json`))
+
+    expect(JSON.parse(world.files.get(`${DIR}/history.json`) ?? '{}')).toEqual({
+      version: 1,
+      sessions: { 'old-1': { mtimeMs: 1, preloaded: 20_000, prompts: [{ n: 1, context: 60_000, requests: 4, slip: 0 }] } },
+    })
+  })
+})

@@ -70,6 +70,37 @@ describe('advise', () => {
     expect(advise({ ...base, contextTokens: 24_000 })).toBeUndefined()
   })
 
+  test('what a new chat reads back in its first prompt makes it start larger', () => {
+    expect(advise({ ...base, rebuildTokens: 34_000 })).toMatchObject({ freshTokens: 58_000 })
+  })
+
+  test('a payback after the session would likely have ended is no saving', () => {
+    // Three requests a prompt: 4.3 requests to pay back is within 2 prompts.
+    expect(advise({ ...base, requestsPerPrompt: 3 })).toMatchObject({ paybackPrompts: 2, isCheaper: true })
+    expect(advise({ ...base, requestsPerPrompt: 3, promptsLeft: 1 })).toMatchObject({ paybackPrompts: 2, isCheaper: false })
+  })
+
+  test('a cache that often lapses between prompts makes the smaller context pay back sooner', () => {
+    // Half the later prompts write the context again: 200k at $10 against 24k.
+    expect(advise({ ...base, requestsPerPrompt: 1, lapseChance: 0.5 })).toMatchObject({ paybackPrompts: 2, isCheaper: true })
+  })
+
+  test('the slip point learned replaces 150k, and a prompt before it counts at the usual growth', () => {
+    const slow = { ...base, requestsPerPrompt: 1 }
+
+    expect(advise({ ...slow, slip: { tokens: 250_000 } })).toMatchObject({ isLong: false, isNearing: false, isSuggested: false })
+    expect(advise({ ...slow, slip: { tokens: 250_000 }, growthPerPrompt: 60_000 })).toMatchObject({
+      isLong: false,
+      isNearing: true,
+      slipTokens: 250_000,
+      isSlipLearned: true,
+      isSuggested: true,
+    })
+    expect(advise({ ...slow, slip: { tokens: 175_000 } })).toMatchObject({ isLong: true, isSlipLearned: true })
+    expect(advise({ ...slow, slip: 'none', growthPerPrompt: 60_000 })).toMatchObject({ isLong: false, isNearing: false, isSuggested: false })
+    expect(advise(slow)).toMatchObject({ isLong: true, slipTokens: 150_000, isSlipLearned: false })
+  })
+
   test('a 5-minute cache writes for less, which shortens the payback', () => {
     const hour = advise({ ...base, contextTokens: 60_000 })
     const fiveMinutes = advise({ ...base, contextTokens: 60_000, ttlMs: 300_000 })
@@ -134,6 +165,16 @@ describe('adviceFor', () => {
     expect(isHandoffWorthIt({ ...facts, preloaded: null })).toBe(false)
   })
 
+  test('until this session has three prompts, the history speaks for it', () => {
+    const profile = { sessions: 6, requestsPerPrompt: 2, growthPerPrompt: 60_000, rebuildTokens: 10_000, gaps: [], lengths: [], slip: { tokens: 250_000 } }
+    const advice = adviceFor({ ...facts, profile })
+
+    // Two requests a prompt, as the history says, take 3 prompts to pay back: not cheaper.
+    expect(advice).toMatchObject({ freshTokens: 34_000, paybackPrompts: 3, isCheaper: false, isNearing: true })
+    // With three prompts of its own, this session's 8 requests count.
+    expect(adviceFor({ ...facts, profile, rows: [row(1, 6, 100_000), ...facts.rows] })).toMatchObject({ paybackPrompts: 1, isCheaper: true })
+  })
+
   test('prompts that do not say how many requests they took are left out of the mean', () => {
     expect(requestsPerPrompt([row(1, undefined), row(2, 4)])).toBe(4)
     expect(requestsPerPrompt([])).toBe(1)
@@ -178,6 +219,24 @@ describe('adviceLine', () => {
       'Long context (200k): answers may lose track of earlier details. A new chat starts at about 24k. /token-anatomy handoff writes its first prompt.',
     )
     expect(long && adviceNotice(long)).toMatch(/^A new chat is likely cheaper from here/)
+  })
+
+  test('in the person\'s own words where their sessions show where answers slip', () => {
+    const slow = { ...base, requestsPerPrompt: 1 }
+    const long = advise({ ...slow, slip: { tokens: 175_000 } })
+    const nearing = advise({ ...slow, slip: { tokens: 250_000 }, growthPerPrompt: 60_000 })
+    const general = advise({ ...slow, contextTokens: 140_000, growthPerPrompt: 20_000 })
+
+    expect(long && adviceLine(long, 100, 18)).toBe(
+      'Long context (200k): in your sessions, answers start to slip past about 175k. A new chat from a handoff starts at about 24k.',
+    )
+    expect(nearing && adviceLine(nearing, 100, 18)).toBe(
+      'Context 200k, about a prompt from 250k, where your answers start to slip. A new chat from a handoff starts at about 24k.',
+    )
+    expect(general && adviceLine(general, 100, 18)).toBe(
+      'Context 140k, about a prompt from 150k, where answers may lose track of earlier details. A new chat from a handoff starts at about 24k.',
+    )
+    expect(nearing && adviceLine(nearing, 50, 18)).toBe('About a prompt from 250k, where your answers slip. A new chat starts at about 24k.')
   })
 
   test('shortened where it would take more than two rows', () => {

@@ -9,7 +9,7 @@ import type { ModelUsage, SessionCompactInput, TurnStepInput, TurnStepResult } f
 
 import { readTitle, readTranscript, sizeOf, slashes } from './io'
 import type { Host } from './io'
-import { Logbook } from './logbook'
+import { Logbook, segmentName } from './logbook'
 import type { Ports } from './ports'
 import { costParts, total } from './pricing'
 import { buildCompactRow, buildContextRow, buildHandoffRow, buildKeepWarmRow, buildPromptRow, buildRequestRows, labelOf, preloadedOf } from './rows'
@@ -19,6 +19,8 @@ import type { SettingsRequest } from './request'
 import { adviceFor, adviceNotice, isFresh, isHandoffWorthIt } from './advice'
 import { tokensShort } from './format'
 import { HANDOFF_PROMPT, failureText, handoffPath, textTokens } from './handoff'
+import { HISTORY_FILE, historyText, isCorrection, isFromHandoff, learnProfile, parseHistory, parseLogRows, summariseRows } from './profile'
+import type { Profile, SessionSummary } from './profile'
 import { FIVE_MINUTES, KEEP_WARM_ON, MAX_ROWS, ONE_HOUR, initialCache } from './state'
 import { MIN_CACHE_LOST, cacheLostOf, cachedAfter, contextOf, mergeTools, noTokens, priceStep, tokenParts, tokenTotal } from './steps'
 import type { CharCounts, Step, ToolStat } from './steps'
@@ -59,7 +61,18 @@ type Turn = {
   cacheKept?: number
   /** What handoff prompts written since the prompt before cost. */
   handoffUsd?: number
+  /** Reads of a file already read, and not changed since, in this session. */
+  repeatReads: number
 }
+
+/** Tools that change the file they name: a read after one is no repeat. */
+const WRITING_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
+
+/** What a tool call names, for telling a repeat read: kept in memory only. */
+export type ToolTarget = { path: string; range?: string }
+
+/** How many saved handoffs a first prompt is compared with, newest first. */
+const HANDOFFS_COMPARED = 30
 
 type KeepWarmSum = { requests: number; cacheReadTokens: number; costUsd: number }
 
@@ -130,8 +143,17 @@ export class Recorder {
   /** Keep-warm requests since the last prompt, for that prompt's row. */
   private warmed: KeepWarmSum | undefined
   private pendingTranscript: string | undefined
+  /** Files the main loop has read this session (path and range), until changed or compacted away. */
+  private readonly reads = new Set<string>()
+  /** What the person's past sessions teach, once read. */
+  private learned: Profile | undefined
 
   constructor(private readonly config: Config) {}
+
+  /** What the person's past sessions teach, once the log folder has been read. */
+  get profile(): Profile | undefined {
+    return this.learned
+  }
 
   /** The log folder, once the session has started. */
   get logDir(): string | undefined {
@@ -177,6 +199,7 @@ export class Recorder {
       await logbook.refresh()
       await this.backfillTitles()
     })
+    void logbook.enqueue('learn from past sessions', () => this.learn())
 
     if ((await ports.state.sessionUsd.get()) === null) {
       const usage = await ports.session.usage()
@@ -237,6 +260,7 @@ export class Recorder {
       transcriptOffset: path === null ? undefined : await sizeOf(ports, path),
       steps: [],
       tools: {},
+      repeatReads: 0,
     }
   }
 
@@ -401,12 +425,113 @@ export class Recorder {
     }
   }
 
-  tool(agentId: string | undefined, tool: string, resultChars: number, isError: boolean): void {
+  tool(agentId: string | undefined, tool: string, resultChars: number, isError: boolean, target?: ToolTarget): void {
     const tools = agentId === undefined ? this.turn?.tools : this.agents.get(agentId).tools
 
     if (tools !== undefined) {
       mergeTools(tools, { [tool]: { calls: 1, resultChars, errors: isError ? 1 : 0 } })
     }
+
+    if (agentId === undefined && target !== undefined && !isError) {
+      this.noteRead(tool, target)
+    }
+  }
+
+  /** Counts a read of what the main loop read before and has not changed since. */
+  private noteRead(tool: string, target: ToolTarget): void {
+    if (WRITING_TOOLS.has(tool)) {
+      for (const key of [...this.reads]) {
+        if (key.startsWith(`${target.path}\n`)) {
+          this.reads.delete(key)
+        }
+      }
+
+      return
+    }
+
+    if (tool !== 'Read') {
+      return
+    }
+
+    const key = `${target.path}\n${target.range ?? ''}`
+
+    if (this.reads.has(key)) {
+      if (this.turn !== undefined) {
+        this.turn.repeatReads += 1
+      }
+    } else {
+      this.reads.add(key)
+    }
+  }
+
+  /** The first prompt holds the opening of a handoff saved in the log folder. */
+  private async isFromHandoff(text: string): Promise<boolean> {
+    if (this.context === undefined || text.length < 40) {
+      return false
+    }
+
+    const { ports, logbook } = this.context
+    const folder = `${logbook.dir}/handoffs`
+
+    try {
+      const saved = (await ports.fs.list(folder).catch(() => []))
+        .filter(entry => entry.kind === 'file' && entry.name.endsWith('.md'))
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, HANDOFFS_COMPARED)
+      const texts = await Promise.all(saved.map(entry => ports.fs.readText(`${folder}/${entry.name}`).catch(() => '')))
+
+      return isFromHandoff(text, texts)
+    } catch (error) {
+      ports.debug(`token-usage-anatomy: compare with the saved handoffs: ${String(error)}`)
+
+      return false
+    }
+  }
+
+  /**
+   * Sums up each past session in the log folder once (again when its log
+   * changed), keeps the sums in history.json and learns from them all.
+   * This session is left out: its own rows speak for it.
+   */
+  private async learn(): Promise<void> {
+    if (this.context === undefined) {
+      return
+    }
+
+    const { ports, logbook } = this.context
+    const path = `${logbook.dir}/${HISTORY_FILE}`
+    const sessionId = await ports.session.id()
+    const saved = (await ports.fs.exists(path)) ? parseHistory(await ports.fs.readText(path)) : {}
+    const sessions: Record<string, SessionSummary> = {}
+    let isChanged = false
+
+    for (const entry of await logbook.listSessions()) {
+      const known = saved[entry.id]
+
+      if (entry.id === sessionId) {
+        continue
+      }
+
+      if (known !== undefined && known.mtimeMs === entry.mtimeMs) {
+        sessions[entry.id] = known
+        continue
+      }
+
+      const texts: string[] = []
+
+      for (let segment = 1; segment <= entry.segments; segment += 1) {
+        texts.push(await ports.fs.readText(`${logbook.dir}/${segmentName(entry.id, segment, 'jsonl')}`).catch(() => ''))
+      }
+
+      sessions[entry.id] = summariseRows(texts.flatMap(parseLogRows), entry.mtimeMs)
+      isChanged = true
+    }
+
+    if (isChanged || Object.keys(saved).length !== Object.keys(sessions).length) {
+      await ports.fs.write(path, historyText(sessions))
+    }
+
+    this.learned = learnProfile(Object.values(sessions))
   }
 
   async compacted(
@@ -420,6 +545,8 @@ export class Recorder {
     }
 
     this.hasCompacted = true
+    // What was read is summarised away: reading it again is no repeat.
+    this.reads.clear()
     const { ports, logbook } = this.context
     // The conversation was rewritten: what the cache holds no longer starts
     // the next request, so there is nothing to count down or keep warm.
@@ -457,7 +584,7 @@ export class Recorder {
     const promptNo = Math.max(await ports.state.promptNo.get(), rows.at(-1)?.n ?? 0) + 1
     await ports.state.promptNo.set(() => promptNo)
 
-    const done: Turn = turn ?? { turnId: e.turnId, text: '', startedAt: 0, steps: [], tools: {} }
+    const done: Turn = turn ?? { turnId: e.turnId, text: '', startedAt: 0, steps: [], tools: {}, repeatReads: 0 }
     void logbook.enqueue(`write prompt ${promptNo}`, () => this.finish(done, e, promptNo))
   }
 
@@ -540,6 +667,9 @@ export class Recorder {
       keepWarm: turn.keepWarm,
       cacheKeptTokens: turn.cacheKept,
       handoffUsd: turn.handoffUsd,
+      repeatReads: turn.repeatReads,
+      isCorrection: promptNo > 1 && isCorrection(turn.text),
+      ...(promptNo === 1 && (await this.isFromHandoff(turn.text)) ? { fromHandoff: true } : {}),
       transcriptRequests: priced.filter(step => step.isInTranscript).length,
       subagents,
       engine: {
@@ -667,6 +797,8 @@ export class Recorder {
       handoff: await state.handoff.get(),
       promptNo: await state.promptNo.get(),
       now,
+      profile: this.learned,
+      keepWarm: this.config.keepWarm,
     }
   }
 
@@ -826,6 +958,7 @@ export class Recorder {
     this.handoffUsd = 0
     this.autoHandoffFor = undefined
     this.hasCompacted = false
+    this.reads.clear()
 
     if (this.context === undefined) {
       return

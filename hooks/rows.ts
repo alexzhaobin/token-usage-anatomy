@@ -59,6 +59,11 @@ export type PromptInput = {
   cacheKeptTokens?: number
   /** What handoff prompts written since the prompt before cost. */
   handoffUsd?: number
+  /** Signs the answers slipped: files read again unchanged, and a prompt that corrects the last answer. */
+  repeatReads: number
+  isCorrection: boolean
+  /** The first prompt pasted in a saved handoff. */
+  fromHandoff?: boolean
   transcriptRequests: number
   subagents?: SubagentSummary
   engine: {
@@ -159,6 +164,12 @@ export function buildPromptRow(input: PromptInput): PromptResult {
         }),
     ...(input.cacheKeptTokens === undefined ? {} : { cacheKeptTokens: input.cacheKeptTokens }),
     ...(input.handoffUsd === undefined || input.handoffUsd === 0 ? {} : { handoffCostUsd: round(input.handoffUsd) }),
+    // Signs the answers slipped, for where in the context they start to:
+    // reads of a file already read and not changed since, and whether the
+    // prompt corrects the last answer (the verdict only, never the text).
+    repeatReads: input.repeatReads,
+    isCorrection: input.isCorrection,
+    ...(input.fromHandoff === true ? { fromHandoff: true } : {}),
     // The context window, request by request.
     contextTokens: contexts.at(-1) ?? 0,
     peakContextTokens: contexts.length === 0 ? 0 : Math.max(...contexts.slice(-MAX_LIST)),

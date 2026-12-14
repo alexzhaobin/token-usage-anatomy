@@ -34,6 +34,8 @@ const base = {
   durationMs: 10,
   tools: {},
   transcriptRequests: 0,
+  repeatReads: 0,
+  isCorrection: false,
 }
 
 describe('buildPromptRow', () => {
@@ -248,5 +250,16 @@ describe('subagents', () => {
     expect(summary).toMatchObject({ starts: 1, runs: 1, agentCount: 1, requests: 1, estCostUsd: 0.012 })
     expect(summary?.agents[0]).toMatchObject({ id: 'a1', type: 'Explore', starts: 1, runs: 1, requests: 1, tools: { Read: { calls: 2 } } })
     expect(summarise([])).toBeUndefined()
+  })
+})
+
+describe('slip signals', () => {
+  test('repeat reads and a correction are counted, a handoff start noted only when true', () => {
+    const plain = buildPromptRow({ ...base, steps: [], engine: {} }).row
+    const slipped = buildPromptRow({ ...base, steps: [], engine: {}, repeatReads: 2, isCorrection: true, fromHandoff: true }).row
+
+    expect(plain).toMatchObject({ repeatReads: 0, isCorrection: false })
+    expect(plain.fromHandoff).toBeUndefined()
+    expect(slipped).toMatchObject({ repeatReads: 2, isCorrection: true, fromHandoff: true })
   })
 })

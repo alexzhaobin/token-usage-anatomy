@@ -8,17 +8,24 @@
 // new chat's first cache write) and then saves the difference in context
 // on every request. Pure: no `$`.
 //
-// What it cannot know is how much the new chat will have to read again
-// (files, mostly). So it hints only when the saving is clear: a payback
-// within two prompts and a context at least 30k tokens smaller.
+// Where the person's own sessions say enough (profile.ts), the sums use
+// them: what a new chat reads back in its first prompt, the requests a
+// prompt takes, the chance the cache lapses before the next prompt and how
+// many prompts a session like this one has left. Even so, it hints only
+// when the saving is clear: a payback within two prompts and a context at
+// least 30k tokens smaller.
 //
 // Cost is not all of it: in a long context the model loses track of what
-// sits in the middle. That has no price to work out, so past a fixed size
-// the hint speaks up whatever the cost says.
+// sits in the middle. That has no price to work out, so from the size where
+// the person's answers start to slip (150k until their history shows it),
+// and a prompt before it at their usual growth, the hint speaks up whatever
+// the cost says.
 
 import { tokensShort } from './format'
 import { priceFor, ratesFor } from './pricing'
 import type { Rates } from './prices'
+import { growths, lapseChance, median, promptsLeft } from './profile'
+import type { Profile, Slip } from './profile'
 import { FIVE_MINUTES } from './state'
 import type { CacheClock, CostRow, Handoff, Preloaded } from '../types'
 
@@ -30,8 +37,10 @@ export const HANDOFF_OUTPUT_TOKENS = 2_000
 export const SUGGEST_WITHIN = 2
 /** ...and starts at least this many tokens smaller. */
 export const MIN_SAVED_TOKENS = 30_000
-/** Past this, the hint speaks up for the answers' sake, whatever the cost. */
+/** Past this, the hint speaks up for the answers' sake, whatever the cost, until the person's history shows where. */
 export const LONG_CONTEXT_TOKENS = 150_000
+/** Prompts of this session needed before its own requests or growth are used over the history's. */
+export const OWN_PROMPTS = 3
 
 const PER_TOKEN = 1 / 1_000_000
 
@@ -50,11 +59,21 @@ export type AdviceInput = {
   isCold: boolean
   ttlMs: number
   model: string
+  /** What a new chat reads back in its first prompt, learned; 0 when not known. */
+  rebuildTokens?: number
+  /** The chance the cache lapses before each later prompt, learned; 0 when not known. */
+  lapseChance?: number
+  /** The prompts a session like this one has left, learned; no limit when not known. */
+  promptsLeft?: number
+  /** Where the answers slip, learned; LONG_CONTEXT_TOKENS when not known. */
+  slip?: Slip
+  /** The context's usual growth per prompt; none when not known. */
+  growthPerPrompt?: number
 }
 
 export type Advice = {
   contextTokens: number
-  /** Where a new chat starts: what is preloaded plus the handoff. */
+  /** Where a new chat starts: what is preloaded, the handoff and what it reads back in its first prompt. */
   freshTokens: number
   isCold: boolean
   hasHandoff: boolean
@@ -65,9 +84,15 @@ export type Advice = {
   newUsd: number
   /** Clearly cheaper: a payback within SUGGEST_WITHIN prompts and MIN_SAVED_TOKENS smaller. */
   isCheaper: boolean
-  /** Long enough for the answers to suffer, and MIN_SAVED_TOKENS smaller. */
+  /** Past where the answers slip, and MIN_SAVED_TOKENS smaller. */
   isLong: boolean
-  /** Clear enough to say so: cheaper, long, or both. */
+  /** Not there yet, but one prompt's usual growth away. */
+  isNearing: boolean
+  /** Where the answers slip, if anywhere. */
+  slipTokens?: number
+  /** That figure comes from the person's own sessions. */
+  isSlipLearned: boolean
+  /** Clear enough to say so: cheaper, long or nearing it. */
   isSuggested: boolean
 }
 
@@ -80,7 +105,7 @@ const asPrompt = (tokens: number) => ({ inputTokens: 0, outputTokens: 0, cacheRe
  */
 export function advise(input: AdviceInput): Advice | undefined {
   const context = input.contextTokens
-  const fresh = input.preloadedTokens + input.handoffTokens
+  const fresh = input.preloadedTokens + input.handoffTokens + (input.rebuildTokens ?? 0)
 
   if (context <= fresh) {
     return undefined
@@ -98,18 +123,26 @@ export function advise(input: AdviceInput): Advice | undefined {
   const firstHere = context * (input.isCold ? write(here) : here.cacheRead)
   const handoff = input.hasHandoff ? 0 : firstHere + HANDOFF_OUTPUT_TOKENS * here.output
   const firstThere = handoff + fresh * write(there)
-  // Every later request reads its context from the cache.
-  const savedPerRequest = context * here.cacheRead - fresh * there.cacheRead
+  // Every later request reads its context from the cache, but the first of
+  // each later prompt writes it again when the person was away too long.
+  const savedRead = context * here.cacheRead - fresh * there.cacheRead
 
-  if (savedPerRequest <= 0) {
+  if (savedRead <= 0) {
     return undefined
   }
 
-  const requestsToPayBack = (firstThere - firstHere) / savedPerRequest + 1
-  const paybackPrompts = Math.max(1, Math.ceil(requestsToPayBack / requests))
+  const lapse = input.lapseChance ?? 0
+  const savedWrite = context * write(here) - fresh * write(there)
+  const savedPrompt = (requests - 1) * savedRead + lapse * savedWrite + (1 - lapse) * savedRead
+  const afterFirst = firstHere - firstThere + (requests - 1) * savedRead
+  const paybackPrompts = afterFirst >= 0 ? 1 : 1 + Math.ceil(-afterFirst / savedPrompt)
   const isSmaller = context - fresh >= MIN_SAVED_TOKENS
-  const isCheaper = paybackPrompts <= SUGGEST_WITHIN && isSmaller
-  const isLong = context >= LONG_CONTEXT_TOKENS && isSmaller
+  const isCheaper =
+    paybackPrompts <= SUGGEST_WITHIN && isSmaller && (input.promptsLeft === undefined || paybackPrompts <= input.promptsLeft)
+  const slipTokens = input.slip === undefined ? LONG_CONTEXT_TOKENS : input.slip === 'none' ? undefined : input.slip.tokens
+  const isLong = slipTokens !== undefined && context >= slipTokens && isSmaller
+  const growth = input.growthPerPrompt ?? 0
+  const isNearing = !isLong && slipTokens !== undefined && growth > 0 && context + growth >= slipTokens && isSmaller
 
   return {
     contextTokens: context,
@@ -121,7 +154,10 @@ export function advise(input: AdviceInput): Advice | undefined {
     newUsd: (firstThere + (requests - 1) * fresh * there.cacheRead) * PER_TOKEN,
     isCheaper,
     isLong,
-    isSuggested: isCheaper || isLong,
+    isNearing,
+    ...(slipTokens === undefined ? {} : { slipTokens }),
+    isSlipLearned: input.slip !== undefined,
+    isSuggested: isCheaper || isLong || isNearing,
   }
 }
 
@@ -134,6 +170,9 @@ export function requestsPerPrompt(rows: readonly CostRow[]): number {
 
   return counts.length === 0 ? 1 : counts.reduce((sum, count) => sum + count, 0) / counts.length
 }
+
+/** This session's growth from prompt to prompt, compactions left out. */
+const growthsOf = (rows: readonly CostRow[]): number[] => growths(rows.map(row => row.context?.tokens))
 
 /** A handoff is fresh while no prompt has been answered since it was written. */
 export const isFresh = (handoff: Handoff | null, promptNo: number): handoff is Handoff =>
@@ -148,6 +187,15 @@ export type SessionFacts = {
   now: number
   /** Judge as if the cache had lapsed: what is true once the countdown ends. */
   assumeCold?: boolean
+  /** What the person's past sessions teach, once read. */
+  profile?: Profile
+  /** Keep-warm renewals after each prompt: the cache lives that many lifetimes more. */
+  keepWarm?: number
+}
+
+/** This session's own figure once it has OWN_PROMPTS of them, else the history's. */
+function ownOr<T>(own: readonly unknown[], mine: T, learned: T | undefined): T {
+  return own.length >= OWN_PROMPTS || learned === undefined ? mine : learned
 }
 
 /**
@@ -164,16 +212,27 @@ export function adviceFor(facts: SessionFacts): Advice | undefined {
   }
 
   const hasHandoff = isFresh(facts.handoff, facts.promptNo)
+  const { profile } = facts
+  const counted = facts.rows.slice(-10).filter(row => row.requests !== undefined && row.requests > 0)
+  const steps = growthsOf(facts.rows)
+  const lapse = lapseChance(profile, cache.ttlMs * (1 + (facts.keepWarm ?? 0)))
+  const left = promptsLeft(profile, facts.promptNo)
+  const growth = ownOr(steps, median(steps), profile?.growthPerPrompt)
 
   return advise({
     contextTokens: context.tokens,
     preloadedTokens: preloaded.tokens,
     handoffTokens: hasHandoff && facts.handoff !== null ? facts.handoff.tokens : HANDOFF_TOKENS,
     hasHandoff,
-    requestsPerPrompt: requestsPerPrompt(facts.rows),
+    requestsPerPrompt: ownOr(counted, requestsPerPrompt(facts.rows), profile?.requestsPerPrompt),
     isCold: facts.assumeCold === true || (cache.expiresAt !== null && facts.now >= cache.expiresAt),
     ttlMs: cache.ttlMs,
     model: cache.model,
+    ...(profile?.rebuildTokens === undefined ? {} : { rebuildTokens: profile.rebuildTokens }),
+    ...(lapse === undefined ? {} : { lapseChance: lapse }),
+    ...(left === undefined ? {} : { promptsLeft: left }),
+    ...(profile?.slip === undefined ? {} : { slip: profile.slip }),
+    ...(growth === undefined ? {} : { growthPerPrompt: growth }),
   })
 }
 
@@ -192,6 +251,26 @@ export function isHandoffWorthIt(facts: SessionFacts): boolean {
 const prompts = (count: number): string => `${count} ${count === 1 ? 'prompt' : 'prompts'}`
 
 /**
+ * Why a new chat would answer better, in full and short: past where the
+ * answers slip, or a prompt from it. From the person's own sessions where
+ * they show it, else the general rule.
+ */
+function slipWords(advice: Advice): [string, string] {
+  const context = tokensShort(advice.contextTokens)
+  const slip = tokensShort(advice.slipTokens ?? LONG_CONTEXT_TOKENS)
+
+  if (advice.isNearing) {
+    return advice.isSlipLearned
+      ? [`Context ${context}, about a prompt from ${slip}, where your answers start to slip.`, `About a prompt from ${slip}, where your answers slip.`]
+      : [`Context ${context}, about a prompt from ${slip}, where answers may lose track of earlier details.`, `About a prompt from ${slip}, where answers may lose track.`]
+  }
+
+  return advice.isSlipLearned
+    ? [`Long context (${context}): in your sessions, answers start to slip past about ${slip}.`, `Long context (${context}): your answers slip past about ${slip}.`]
+    : [`Long context (${context}): answers may lose track of earlier details.`, `Long context (${context}): answers may lose track.`]
+}
+
+/**
  * The hint in words, shortened where the full sentence and its button
  * (`reserved` cells) would take more than two rows.
  */
@@ -202,10 +281,8 @@ export function adviceLine(advice: Advice, columns: number, reserved = 0): strin
   const ready = advice.hasHandoff ? ' Handoff ready.' : ''
 
   if (!advice.isCheaper) {
-    const lines = [
-      `Long context (${context}): answers may lose track of earlier details. A new chat from a handoff starts at about ${fresh}.${ready}`,
-      `Long context (${context}): answers may lose track. A new chat starts at about ${fresh}.`,
-    ]
+    const [full, short] = slipWords(advice)
+    const lines = [`${full} A new chat from a handoff starts at about ${fresh}.${ready}`, `${short} A new chat starts at about ${fresh}.`]
 
     return lines.find(line => line.length + reserved <= columns * 2) ?? lines.at(-1) ?? ''
   }
@@ -239,7 +316,7 @@ export function adviceNotice(advice: Advice): string {
   const fresh = tokensShort(advice.freshTokens)
   const why = advice.isCheaper
     ? `A new chat is likely cheaper from here: every request re-reads ${context}, a new chat starts at about ${fresh}.`
-    : `Long context (${context}): answers may lose track of earlier details. A new chat starts at about ${fresh}.`
+    : `${slipWords(advice)[0]} A new chat starts at about ${fresh}.`
 
   return `${why} /token-anatomy handoff writes its first prompt.`
 }

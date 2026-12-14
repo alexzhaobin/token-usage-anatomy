@@ -20,7 +20,7 @@ import { hostFrom } from './io'
 import type { Ports } from './ports'
 import { PRICES } from './prices'
 import { Recorder } from './recorder'
-import type { Config, HandoffResult } from './recorder'
+import type { Config, HandoffResult, ToolTarget } from './recorder'
 import { REQUEST_EVERY_MS } from './request'
 import { DEFAULT_KEEP_WARM, KEEP_WARM_ON, MAX_KEEP_WARM, OFFER_AGAIN_MS, initialCache } from './state'
 import type { CharCounts } from './steps'
@@ -99,6 +99,19 @@ function configOf(options: PluginOptions): Config {
     keepWarm:
       typeof options.keepWarm === 'number' && Number.isFinite(options.keepWarm) ? keepWarmCount(options.keepWarm) : DEFAULT_KEEP_WARM,
   }
+}
+
+/** The file a tool call names and the part of it read, to tell a repeat read; kept in memory only. */
+function targetOf(e: Record<string, unknown>): ToolTarget | undefined {
+  const path = typeof e.file_path === 'string' ? e.file_path : typeof e.notebook_path === 'string' ? e.notebook_path : undefined
+
+  if (path === undefined || path === '') {
+    return undefined
+  }
+
+  const range = [e.offset, e.limit, e.pages].map(part => (part === undefined ? '' : String(part))).join(':')
+
+  return { path, range }
 }
 
 /** The size of a tool's result, never its contents. */
@@ -620,7 +633,7 @@ export const register: Register = (on, options) => {
 
     try {
       const isDenied = 'deny' in result && result.deny !== undefined
-      recorder.tool(e.agentId, String(e.tool), isDenied ? 0 : resultSize(result), isDenied || result.isError === true)
+      recorder.tool(e.agentId, String(e.tool), isDenied ? 0 : resultSize(result), isDenied || result.isError === true, targetOf(e))
     } catch (error) {
       $.ui.log(failed('count a tool call', error), { to: 'debug' })
     }
@@ -799,6 +812,8 @@ export const register: Register = (on, options) => {
       handoff: await read($, handoffAtom),
       promptNo: await read($, promptNoAtom),
       now,
+      profile: recorder.profile,
+      keepWarm: config.keepWarm,
     }
     const view: BandView = {
       rows: await read($, rowsAtom),
@@ -854,6 +869,8 @@ export const register: Register = (on, options) => {
       handoff: await read($, handoffAtom),
       promptNo: await read($, promptNoAtom),
       now,
+      profile: recorder.profile,
+      keepWarm: config.keepWarm,
     }
     const view: BandView = {
       rows: await read($, rowsAtom),

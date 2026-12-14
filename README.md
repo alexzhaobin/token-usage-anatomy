@@ -109,13 +109,26 @@ and once the cache has gone cold:
 Cache cold: your next prompt here writes 200k again. A new chat from the saved handoff starts at about 20.1k.  [Copy handoff]
 ```
 
-Cost is not all of it. In a long context the model loses track of details in the middle of the conversation, and its answers get worse. That has no price to work out, so from 150k tokens on the chart speaks up whatever the cost says, as long as a new chat would start at least 30k tokens smaller:
+Cost is not all of it. In a long context the model loses track of details in the middle of the conversation, and its answers get worse. That has no price to work out, so from the size where answers start to slip the chart speaks up whatever the cost says, as long as a new chat would start at least 30k tokens smaller. That size is 150k until your own sessions show where it is (below). The hint also comes a prompt early, when the context would pass that size within one prompt at its usual growth, so the handoff is written while the answers are still good:
 
 ```
 Long context (180k): answers may lose track of earlier details. A new chat from a handoff starts at about 21k.  [Write handoff]
 ```
 
 Where a new chat is cheaper as well, the cost hint says both, if it fits.
+
+**Learned from your own sessions.** When a session starts, the mod reads the logs of your past sessions in the log folder, sums each one up once in `history.json`, and uses what they show in place of general assumptions, each figure only once enough history stands behind it:
+
+| Figure | From | Needs |
+|---|---|---|
+| What a new chat reads back | How much a new chat's context grows in its first prompt beyond a usual prompt's growth: from chats started with a handoff once there are five, else from every new chat. It is added to where a new chat starts | 5 sessions |
+| Requests per prompt | This session's own average once it has three prompts; before that, your history's | 20 prompts |
+| The chance the cache lapses | How often you have been away between prompts for longer than the cache lives (with keep-warm on, with its renewals). Each later prompt then writes the context again, which a smaller context makes cheaper | 20 gaps |
+| Prompts left | How many prompts sessions that got this far went on for. A payback after the session would likely have ended is no saving | 5 longer sessions |
+| Growth per prompt | This session's own median growth once it has three prompts, else your history's. It decides when the context is a prompt from where answers slip | 20 prompts |
+| Where answers slip | Signs, counted for each prompt: a file read again that was read before and not changed since, a prompt that corrects the last answer (it opens with a no, or says something was forgotten or missed), and a prompt you interrupted. The slip point is the smallest context size where prompts with a sign are clearly more common (half again, and at least 5 points) than in your smallest third of contexts, both in the next 25k and in everything above. Where enough history shows no such rise, the quality hint stays quiet | 120 prompts with the signs counted |
+
+Only the verdicts are kept: whether a prompt was a correction, never its text, and how many reads were repeats, never the files.
 
 In VS Code and the mobile apps, where no chart is drawn above the prompt, the same hint is a notice, once a session.
 
@@ -125,7 +138,9 @@ In VS Code and the mobile apps, where no chart is drawn above the prompt, the sa
 
 **This is off until you turn it on**, like keep-warm and in the same four ways: the chart offers it, with **Turn on** and **No thanks** buttons, in a session where it would pay (while the keep-warm offer is not showing, so there is one question at a time), and again a day after a no; `/token-anatomy autohandoff on` and `off`; the `autoHandoff` setting; or its switch on the viewer page.
 
-What the hint leaves out: how much the new chat will have to read again (files, mostly), and what the old conversation knows that 600 words do not carry. So it speaks up only when the gap is wide: a payback within two prompts, or a context of 150k or more, and in either case a context at least 30k tokens smaller. It is a prompt to consider, not a rule.
+What the hint leaves out: what the old conversation knows that 600 words do not carry, and, until your history shows it, how much the new chat will have to read again (files, mostly). So it speaks up only when the gap is wide: a payback within two prompts, or a context past (or a prompt from) where answers slip, and in either case a context at least 30k tokens smaller. It is a prompt to consider, not a rule.
+
+How the hint decides, the formulas and every threshold: [doc/new-chat-advice.md](doc/new-chat-advice.md).
 
 ### The viewer page
 
@@ -189,6 +204,7 @@ Set these with `/plugin` in Claude Code, or `claude plugin configure token-usage
 | `pricing.js` | The price table the rows were priced with |
 | `viewer.html` | A copy of `assets/viewer.html`, refreshed when a session starts |
 | `settings.js` | Whether keep-warm and the automatic handoff are on, for the viewer's switches to show |
+| `history.json` | One short summary per past session, for the new-chat hint to learn from: per prompt its context size, requests, the gap before it and its count of slip signs. Rebuilt from the logs if deleted |
 | `handoffs/<session>.md` | The handoff prompt for a new chat, once one is written: a summary of your conversation in the model's words, replaced each time. Written on `/token-anatomy handoff`, its button, and by the automatic handoff once you have turned that on |
 
 The viewer page itself writes one file there, `settings-request.json`, and only when you press one of its switches: the setting, the value asked for and the time. The mod reads it and nothing else acts on it. The page also asks the browser to remember the folder you chose, so a later visit needs no dialog.
@@ -213,7 +229,7 @@ It also keeps session titles in Claude Code's per-plugin store, so the viewer ca
 - **Thinking** tokens are the API's own count where it reports one. Where it does not, they are estimated from the share of thinking text, and the viewer marks them "(est.)".
 - **Dollars** are priced per request from [`hooks/prices.ts`](hooks/prices.ts), a dated table copied from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing): 5-minute and 1-hour cache writes, long-prompt rates, fast mode and US-only inference included. The band and viewer show the table's date.
 - **Keep-warm and handoff requests** are priced like any other request and kept out of the prompts' bars: each has its own row, and the next prompt's row carries their count and price (`keepWarmRequests`, `keepWarmCostUsd`, `handoffCostUsd`). A handoff's row holds the request's tokens and the prompt's length, never its text.
-- **The new-chat hint** compares only what the context costs each way, since the work itself costs the same. Carrying on: the next request reads the context (or writes it again, if the cache is cold), and so does every request after. A new chat: the handoff request (a read of this context and about 2,000 output tokens; nothing if one is saved), then a first write of what is preloaded plus the handoff, then reads of that. The payback is the number of prompts, at this session's average requests per prompt, until the second total is the smaller. From 150k tokens of context it is shown whatever the payback, for the answers' sake. It is shown only once the context, the preloaded part, the model and the cache's lifetime are all known.
+- **The new-chat hint** compares only what the context costs each way, since the work itself costs the same. Carrying on: the next request reads the context (or writes it again, if the cache is cold), and so does every request after. A new chat: the handoff request (a read of this context and about 2,000 output tokens; nothing if one is saved), then a first write of what is preloaded plus the handoff plus what a new chat reads back, then reads of that. The first request of each later prompt, both ways, writes its context again with the learned chance of a lapse. The payback is the number of prompts, at the average requests per prompt, until the second total is the smaller, and it must come before the prompts a session like this one usually has left. Past where answers slip, or a prompt from it, it is shown whatever the payback, for the answers' sake. Growth is left out of the cost: both chats grow by the same work. It is shown only once the context, the preloaded part, the model and the cache's lifetime are all known.
 - **Unattributed**: after each prompt the mod compares its total with Claude Code's own cost count. A shortfall (from background calls that leave no transcript entry, for example) is drawn as "unattributed"; an excess is noted. Neither is hidden.
 
 ## Uninstall
