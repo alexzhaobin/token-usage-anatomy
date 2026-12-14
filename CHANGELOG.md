@@ -4,6 +4,10 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- The new-chat hint speaks up for a long context too: from 150k tokens, when a new chat would start at least 30k smaller, the chart says answers may lose track of earlier details, whatever the cost works out to. Where a new chat is also cheaper, the cost hint says both, if it fits. Where no chart is drawn, it is the once-a-session notice. The automatic handoff is still decided by cost alone.
+
 ## [0.3.0] - 2026-11-27
 
 ### Added

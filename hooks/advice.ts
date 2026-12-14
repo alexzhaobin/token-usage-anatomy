@@ -11,6 +11,10 @@
 // What it cannot know is how much the new chat will have to read again
 // (files, mostly). So it hints only when the saving is clear: a payback
 // within two prompts and a context at least 30k tokens smaller.
+//
+// Cost is not all of it: in a long context the model loses track of what
+// sits in the middle. That has no price to work out, so past a fixed size
+// the hint speaks up whatever the cost says.
 
 import { tokensShort } from './format'
 import { priceFor, ratesFor } from './pricing'
@@ -26,6 +30,8 @@ export const HANDOFF_OUTPUT_TOKENS = 2_000
 export const SUGGEST_WITHIN = 2
 /** ...and starts at least this many tokens smaller. */
 export const MIN_SAVED_TOKENS = 30_000
+/** Past this, the hint speaks up for the answers' sake, whatever the cost. */
+export const LONG_CONTEXT_TOKENS = 150_000
 
 const PER_TOKEN = 1 / 1_000_000
 
@@ -57,7 +63,11 @@ export type Advice = {
   /** What the next prompt's context costs here and in a new chat, handoff included (API list prices). */
   hereUsd: number
   newUsd: number
-  /** Clear enough to say so. */
+  /** Clearly cheaper: a payback within SUGGEST_WITHIN prompts and MIN_SAVED_TOKENS smaller. */
+  isCheaper: boolean
+  /** Long enough for the answers to suffer, and MIN_SAVED_TOKENS smaller. */
+  isLong: boolean
+  /** Clear enough to say so: cheaper, long, or both. */
   isSuggested: boolean
 }
 
@@ -97,6 +107,9 @@ export function advise(input: AdviceInput): Advice | undefined {
 
   const requestsToPayBack = (firstThere - firstHere) / savedPerRequest + 1
   const paybackPrompts = Math.max(1, Math.ceil(requestsToPayBack / requests))
+  const isSmaller = context - fresh >= MIN_SAVED_TOKENS
+  const isCheaper = paybackPrompts <= SUGGEST_WITHIN && isSmaller
+  const isLong = context >= LONG_CONTEXT_TOKENS && isSmaller
 
   return {
     contextTokens: context,
@@ -106,7 +119,9 @@ export function advise(input: AdviceInput): Advice | undefined {
     paybackPrompts,
     hereUsd: (firstHere + (requests - 1) * context * here.cacheRead) * PER_TOKEN,
     newUsd: (firstThere + (requests - 1) * fresh * there.cacheRead) * PER_TOKEN,
-    isSuggested: paybackPrompts <= SUGGEST_WITHIN && context - fresh >= MIN_SAVED_TOKENS,
+    isCheaper,
+    isLong,
+    isSuggested: isCheaper || isLong,
   }
 }
 
@@ -165,12 +180,13 @@ export function adviceFor(facts: SessionFacts): Advice | undefined {
 /**
  * Whether a handoff written now, while the cache is still warm, would
  * clearly be the cheaper way back once it has lapsed: judged as it will be
- * then, cold and with the handoff saved.
+ * then, cold and with the handoff saved. By cost alone: this spends a
+ * request unasked, so a long context is no reason by itself.
  */
 export function isHandoffWorthIt(facts: SessionFacts): boolean {
   const saved: Handoff = { promptNo: facts.promptNo, path: '', tokens: HANDOFF_TOKENS, at: facts.now, isAuto: true }
 
-  return adviceFor({ ...facts, assumeCold: true, handoff: saved })?.isSuggested === true
+  return adviceFor({ ...facts, assumeCold: true, handoff: saved })?.isCheaper === true
 }
 
 const prompts = (count: number): string => `${count} ${count === 1 ? 'prompt' : 'prompts'}`
@@ -183,6 +199,17 @@ export function adviceLine(advice: Advice, columns: number, reserved = 0): strin
   const context = tokensShort(advice.contextTokens)
   const fresh = tokensShort(advice.freshTokens)
   const payback = `pays back within ${prompts(advice.paybackPrompts)}`
+  const ready = advice.hasHandoff ? ' Handoff ready.' : ''
+
+  if (!advice.isCheaper) {
+    const lines = [
+      `Long context (${context}): answers may lose track of earlier details. A new chat from a handoff starts at about ${fresh}.${ready}`,
+      `Long context (${context}): answers may lose track. A new chat starts at about ${fresh}.`,
+    ]
+
+    return lines.find(line => line.length + reserved <= columns * 2) ?? lines.at(-1) ?? ''
+  }
+
   const lines = advice.isCold
     ? advice.hasHandoff
       ? [
@@ -194,10 +221,25 @@ export function adviceLine(advice: Advice, columns: number, reserved = 0): strin
           `Cache cold: ${context} to write again here, about ${fresh} in a new chat.`,
         ]
     : [
-        `A new chat is likely cheaper: every request here re-reads ${context}, a new chat starts at about ${fresh} and ${payback}.` +
-          (advice.hasHandoff ? ' Handoff ready.' : ''),
+        ...(advice.isLong
+          ? [
+              `A new chat is likely cheaper, and long contexts lose track of earlier details: every request here re-reads ${context}, a new chat starts at about ${fresh} and ${payback}.${ready}`,
+            ]
+          : []),
+        `A new chat is likely cheaper: every request here re-reads ${context}, a new chat starts at about ${fresh} and ${payback}.${ready}`,
         `A new chat is likely cheaper: ${context} re-read per request here, about ${fresh} there.`,
       ]
 
   return lines.find(line => line.length + reserved <= columns * 2) ?? lines.at(-1) ?? ''
+}
+
+/** The hint as a notice, where no band can show it. */
+export function adviceNotice(advice: Advice): string {
+  const context = tokensShort(advice.contextTokens)
+  const fresh = tokensShort(advice.freshTokens)
+  const why = advice.isCheaper
+    ? `A new chat is likely cheaper from here: every request re-reads ${context}, a new chat starts at about ${fresh}.`
+    : `Long context (${context}): answers may lose track of earlier details. A new chat starts at about ${fresh}.`
+
+  return `${why} /token-anatomy handoff writes its first prompt.`
 }

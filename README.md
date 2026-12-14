@@ -109,15 +109,23 @@ and once the cache has gone cold:
 Cache cold: your next prompt here writes 200k again. A new chat from the saved handoff starts at about 20.1k.  [Copy handoff]
 ```
 
+Cost is not all of it. In a long context the model loses track of details in the middle of the conversation, and its answers get worse. That has no price to work out, so from 150k tokens on the chart speaks up whatever the cost says, as long as a new chat would start at least 30k tokens smaller:
+
+```
+Long context (180k): answers may lose track of earlier details. A new chat from a handoff starts at about 21k.  [Write handoff]
+```
+
+Where a new chat is cheaper as well, the cost hint says both, if it fits.
+
 In VS Code and the mobile apps, where no chart is drawn above the prompt, the same hint is a notice, once a session.
 
 **`/token-anatomy handoff`** (or the button) writes the new chat's first prompt for you. One request goes over the conversation, read from the cache, and asks the model for a self-contained prompt of at most 600 words: the goal, the state of the work, the decisions and their reasons, the files and commands that matter, and what to do next. It is copied to the clipboard and saved as `handoffs/<session>.md` in the log folder. Start a new chat and paste it. Asked again before your next prompt, the command hands you the saved one and sends nothing.
 
-**Before the cache lapses for good**, the mod can write the handoff itself, in the cache's last minute, provided a new chat would start at least 30k tokens smaller. With keep-warm off that is the end of the cache's first lifetime; with keep-warm on, it comes after the renewals are used up. Reading a warm cache costs a tenth of the input price or less; once the cache is cold, the same request would cost as much as carrying on. So this is the last moment a handoff is cheap, and it is what makes the new chat the cheap way back after a long break. It is one request, once after each prompt: for a 200k-token context on Claude Opus 5, about $0.15 at API list prices, against $2.00 to write that context again. The clipboard is left alone and nothing is announced; the chart offers the saved handoff when you return. Like a renewal, it is never sent while a prompt runs, in a session nobody is looking at, or after `/model`.
+**Before the cache lapses for good**, the mod can write the handoff itself, in the cache's last minute, provided a new chat would start at least 30k tokens smaller and be clearly cheaper. A long context alone is no reason to send it. With keep-warm off that is the end of the cache's first lifetime; with keep-warm on, it comes after the renewals are used up. Reading a warm cache costs a tenth of the input price or less; once the cache is cold, the same request would cost as much as carrying on. So this is the last moment a handoff is cheap, and it is what makes the new chat the cheap way back after a long break. It is one request, once after each prompt: for a 200k-token context on Claude Opus 5, about $0.15 at API list prices, against $2.00 to write that context again. The clipboard is left alone and nothing is announced; the chart offers the saved handoff when you return. Like a renewal, it is never sent while a prompt runs, in a session nobody is looking at, or after `/model`.
 
 **This is off until you turn it on**, like keep-warm and in the same four ways: the chart offers it, with **Turn on** and **No thanks** buttons, in a session where it would pay (while the keep-warm offer is not showing, so there is one question at a time), and again a day after a no; `/token-anatomy autohandoff on` and `off`; the `autoHandoff` setting; or its switch on the viewer page.
 
-What the hint leaves out: how much the new chat will have to read again (files, mostly), and what the old conversation knows that 600 words do not carry. So it speaks up only when the gap is wide: a payback within two prompts and a context at least 30k tokens smaller. It is a prompt to consider, not a rule.
+What the hint leaves out: how much the new chat will have to read again (files, mostly), and what the old conversation knows that 600 words do not carry. So it speaks up only when the gap is wide: a payback within two prompts, or a context of 150k or more, and in either case a context at least 30k tokens smaller. It is a prompt to consider, not a rule.
 
 ### The viewer page
 
@@ -205,7 +213,7 @@ It also keeps session titles in Claude Code's per-plugin store, so the viewer ca
 - **Thinking** tokens are the API's own count where it reports one. Where it does not, they are estimated from the share of thinking text, and the viewer marks them "(est.)".
 - **Dollars** are priced per request from [`hooks/prices.ts`](hooks/prices.ts), a dated table copied from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing): 5-minute and 1-hour cache writes, long-prompt rates, fast mode and US-only inference included. The band and viewer show the table's date.
 - **Keep-warm and handoff requests** are priced like any other request and kept out of the prompts' bars: each has its own row, and the next prompt's row carries their count and price (`keepWarmRequests`, `keepWarmCostUsd`, `handoffCostUsd`). A handoff's row holds the request's tokens and the prompt's length, never its text.
-- **The new-chat hint** compares only what the context costs each way, since the work itself costs the same. Carrying on: the next request reads the context (or writes it again, if the cache is cold), and so does every request after. A new chat: the handoff request (a read of this context and about 2,000 output tokens; nothing if one is saved), then a first write of what is preloaded plus the handoff, then reads of that. The payback is the number of prompts, at this session's average requests per prompt, until the second total is the smaller. It is shown only once the context, the preloaded part, the model and the cache's lifetime are all known.
+- **The new-chat hint** compares only what the context costs each way, since the work itself costs the same. Carrying on: the next request reads the context (or writes it again, if the cache is cold), and so does every request after. A new chat: the handoff request (a read of this context and about 2,000 output tokens; nothing if one is saved), then a first write of what is preloaded plus the handoff, then reads of that. The payback is the number of prompts, at this session's average requests per prompt, until the second total is the smaller. From 150k tokens of context it is shown whatever the payback, for the answers' sake. It is shown only once the context, the preloaded part, the model and the cache's lifetime are all known.
 - **Unattributed**: after each prompt the mod compares its total with Claude Code's own cost count. A shortfall (from background calls that leave no transcript entry, for example) is drawn as "unattributed"; an excess is noted. Neither is hidden.
 
 ## Uninstall

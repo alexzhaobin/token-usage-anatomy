@@ -917,7 +917,7 @@ describe('a handoff prompt for a new chat', () => {
 
     // 200k re-read by every request here; 20k preloaded and a 1k handoff there.
     expect((await ui.find({ type: 'Text', text: /A new chat is likely cheaper/ }))?.text).toBe(
-      'A new chat is likely cheaper: every request here re-reads 200k, a new chat starts at about 21k and pays back within 2 prompts. ',
+      'A new chat is likely cheaper, and long contexts lose track of earlier details: every request here re-reads 200k, a new chat starts at about 21k and pays back within 2 prompts. ',
     )
     expect((await ui.find({ key: 'handoff' }))?.props.label).toBe('Write handoff')
     await ui.press({ key: 'handoff' })

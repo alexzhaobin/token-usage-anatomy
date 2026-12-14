@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { HANDOFF_TOKENS, advise, adviceFor, adviceLine, isFresh, isHandoffWorthIt, requestsPerPrompt } from '../hooks/advice'
+import { HANDOFF_TOKENS, advise, adviceFor, adviceLine, adviceNotice, isFresh, isHandoffWorthIt, requestsPerPrompt } from '../hooks/advice'
 import type { AdviceInput, SessionFacts } from '../hooks/advice'
 import { HANDOFF_PROMPT, failureText, handoffPath, textTokens } from '../hooks/handoff'
 import { ONE_HOUR } from '../hooks/state'
@@ -28,14 +28,23 @@ describe('advise', () => {
 
     // Here: 8 reads of 200k. There: the handoff (a read of 200k and 2k of
     // output), a 1-hour write of 24k, then 7 reads of 24k.
-    expect(advice).toMatchObject({ contextTokens: 200_000, freshTokens: 24_000, paybackPrompts: 1, isSuggested: true })
+    expect(advice).toMatchObject({ contextTokens: 200_000, freshTokens: 24_000, paybackPrompts: 1, isCheaper: true, isLong: true, isSuggested: true })
     expect(micro(advice?.hereUsd ?? 0)).toBe(800_000)
     expect(micro(advice?.newUsd ?? 0)).toBe(474_000)
   })
 
-  test('the same context in a chat of one request a prompt takes five prompts: no hint', () => {
+  test('the same context in a chat of one request a prompt takes five prompts: not cheaper, but long enough to hint', () => {
     // 290k of extra cost up front, 88k saved per request: 4.3 requests.
-    expect(advise({ ...base, requestsPerPrompt: 1 })).toMatchObject({ paybackPrompts: 5, isSuggested: false })
+    expect(advise({ ...base, requestsPerPrompt: 1 })).toMatchObject({ paybackPrompts: 5, isCheaper: false, isLong: true, isSuggested: true })
+  })
+
+  test('long from 150k: below it, a slow payback is no hint', () => {
+    expect(advise({ ...base, contextTokens: 150_000, requestsPerPrompt: 1 })).toMatchObject({ isCheaper: false, isLong: true, isSuggested: true })
+    expect(advise({ ...base, contextTokens: 149_999, requestsPerPrompt: 1 })).toMatchObject({ isCheaper: false, isLong: false, isSuggested: false })
+  })
+
+  test('not long when a new chat would start less than 30k smaller', () => {
+    expect(advise({ ...base, preloadedTokens: 175_000, requestsPerPrompt: 1 })).toMatchObject({ isLong: false, isSuggested: false })
   })
 
   test('a middling context takes three prompts: no hint', () => {
@@ -53,7 +62,7 @@ describe('advise', () => {
 
   test('a cold cache with no handoff: writing one costs what carrying on does, so the payback is as when warm', () => {
     expect(advise({ ...base, isCold: true })).toMatchObject({ paybackPrompts: 1, isSuggested: true })
-    expect(advise({ ...base, isCold: true, requestsPerPrompt: 1 })).toMatchObject({ paybackPrompts: 5, isSuggested: false })
+    expect(advise({ ...base, isCold: true, requestsPerPrompt: 1 })).toMatchObject({ paybackPrompts: 5, isCheaper: false })
   })
 
   test('no hint for a saving under 30k tokens, and no advice when a new chat is no smaller', () => {
@@ -118,6 +127,7 @@ describe('adviceFor', () => {
   })
 
   test('a handoff before the lapse is worth it when a new chat would start at least 30k smaller', () => {
+    // Judged on cost only: a long context alone spends no request unasked.
     expect(isHandoffWorthIt(facts)).toBe(true)
     // 50k here against 24k there: not enough to spend a request on.
     expect(isHandoffWorthIt({ ...facts, rows: [row(1, 6, 50_000)] })).toBe(false)
@@ -131,7 +141,8 @@ describe('adviceFor', () => {
 })
 
 describe('adviceLine', () => {
-  const advice = advise(base)
+  const long = advise(base)
+  const advice = long && { ...long, isLong: false }
 
   test('says what each way costs in context, and when a new chat pays back', () => {
     expect(advice && adviceLine(advice, 100, 18)).toBe(
@@ -144,6 +155,29 @@ describe('adviceLine', () => {
     expect(advice && adviceLine({ ...advice, isCold: true, hasHandoff: true }, 100, 18)).toBe(
       'Cache cold: your next prompt here writes 200k again. A new chat from the saved handoff starts at about 24k.',
     )
+  })
+
+  test('a long context that is also cheaper says both, where it fits', () => {
+    expect(long && adviceLine(long, 100, 18)).toBe(
+      'A new chat is likely cheaper, and long contexts lose track of earlier details: every request here re-reads 200k, a new chat starts at about 24k and pays back within 1 prompt.',
+    )
+    expect(long && adviceLine(long, 80, 18)).toBe(
+      'A new chat is likely cheaper: every request here re-reads 200k, a new chat starts at about 24k and pays back within 1 prompt.',
+    )
+  })
+
+  test('a long context that is not cheaper speaks for the answers', () => {
+    const slow = advise({ ...base, requestsPerPrompt: 1 })
+
+    expect(slow && adviceLine(slow, 100, 18)).toBe(
+      'Long context (200k): answers may lose track of earlier details. A new chat from a handoff starts at about 24k.',
+    )
+    expect(slow && adviceLine({ ...slow, hasHandoff: true }, 100, 18)).toMatch(/about 24k\. Handoff ready\.$/)
+    expect(slow && adviceLine(slow, 50, 18)).toBe('Long context (200k): answers may lose track. A new chat starts at about 24k.')
+    expect(slow && adviceNotice(slow)).toBe(
+      'Long context (200k): answers may lose track of earlier details. A new chat starts at about 24k. /token-anatomy handoff writes its first prompt.',
+    )
+    expect(long && adviceNotice(long)).toMatch(/^A new chat is likely cheaper from here/)
   })
 
   test('shortened where it would take more than two rows', () => {

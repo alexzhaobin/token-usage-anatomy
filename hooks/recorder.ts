@@ -16,7 +16,7 @@ import { buildCompactRow, buildContextRow, buildHandoffRow, buildKeepWarmRow, bu
 import type { Row } from './rows'
 import { REQUEST_FILE, SETTINGS_FILE, parseRequest, settingsScript } from './request'
 import type { SettingsRequest } from './request'
-import { adviceFor, isFresh, isHandoffWorthIt } from './advice'
+import { adviceFor, adviceNotice, isFresh, isHandoffWorthIt } from './advice'
 import { tokensShort } from './format'
 import { HANDOFF_PROMPT, failureText, handoffPath, textTokens } from './handoff'
 import { FIVE_MINUTES, KEEP_WARM_ON, MAX_ROWS, ONE_HOUR, initialCache } from './state'
@@ -641,16 +641,13 @@ export class Recorder {
       await this.snapshot(promptNo)
     }
 
-    // 9. Once a session, where no band can say it: a new chat is likely cheaper.
+    // 9. Once a session, where no band can say it: a new chat is likely cheaper, or the context long.
     if (!this.hasSuggested && !(await ports.session.hasBand()) && (await ports.session.isAttended())) {
       const advice = adviceFor(await this.facts(await ports.now()))
 
       if (advice?.isSuggested === true) {
         this.hasSuggested = true
-        ports.toast(
-          `A new chat is likely cheaper from here: every request re-reads ${tokensShort(advice.contextTokens)}, ` +
-            `a new chat starts at about ${tokensShort(advice.freshTokens)}. /token-anatomy handoff writes its first prompt.`,
-        )
+        ports.toast(adviceNotice(advice))
       }
     }
   }
