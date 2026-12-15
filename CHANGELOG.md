@@ -4,6 +4,8 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
 ### Added
 
 - A chat opened again (`claude --resume`, `--continue`) gets its bars back above the prompt, drawn from the log, and its prompts carry on from the number they stopped at. The first request's cache miss is told from what the last request before had left cached.
@@ -79,7 +81,8 @@ The first release.
 - macOS, Linux and Windows support: transcripts past 4 MiB and log appends go through `scripts/io.sh` or `scripts/io.ps1`.
 - CI on Ubuntu, macOS and Windows: strict validation, unit tests, the plugin directory's file rules, both transcript readers, and the viewer in headless Chrome.
 
-[Unreleased]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.4.0...HEAD
+[Unreleased]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.5.0...HEAD
+[0.5.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.4.0...token-usage-anatomy--v0.5.0
 [0.4.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.3.0...token-usage-anatomy--v0.4.0
 [0.3.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.2.0...token-usage-anatomy--v0.3.0
 [0.2.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.1.0...token-usage-anatomy--v0.2.0
