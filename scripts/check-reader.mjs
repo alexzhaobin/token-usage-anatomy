@@ -14,12 +14,16 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { DIGEST, DIGEST_TRANSCRIPT } from '../tests/fixtures/digest.ts'
 import { REDUCED, TRANSCRIPT, TRANSCRIPT_LINES } from '../tests/fixtures/transcript.ts'
 
 const scripts = dirname(fileURLToPath(import.meta.url))
 const work = mkdtempSync(join(tmpdir(), 'tua-reader-'))
 const transcript = join(work, 'session.jsonl')
 writeFileSync(transcript, TRANSCRIPT)
+// A name that starts with a dash: never taken for an option.
+const digestFile = join(work, '-digest.jsonl')
+writeFileSync(digestFile, DIGEST_TRANSCRIPT)
 
 const has = command => spawnSync(command, ['-c', 'exit 0'], { stdio: 'ignore' }).status === 0
 const hasPwsh = command => spawnSync(command, ['-NoProfile', '-Command', 'exit 0'], { stdio: 'ignore' }).status === 0
@@ -82,6 +86,8 @@ for (const runner of runners) {
     run(runner, ['assistant', transcript, String(pastReqA)]),
     REDUCED.split('\n').slice(2).join('\n') + '\n',
   )
+
+  check(`${runner.name} digest`, run(runner, ['digest', digestFile]), DIGEST)
 
   check(`${runner.name} titles`, run(runner, ['titles', transcript]), titleLines.join('\n') + '\n')
 

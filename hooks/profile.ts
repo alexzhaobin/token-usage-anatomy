@@ -41,8 +41,11 @@ export type PromptPoint = {
 }
 
 export type SessionSummary = {
-  /** The log's modification time when it was summed up: a later one means read it again. */
+  /** The source's modification time when it was summed up: another one means read it again. */
   mtimeMs: number
+  /** Summed up from Claude Code's transcript (else from the mod's own log), and that file's size. */
+  source?: 'transcript'
+  size?: number
   /** What was loaded before the first prompt. */
   preloaded?: number
   /** Its first prompt was a handoff prompt pasted in. */

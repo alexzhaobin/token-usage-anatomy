@@ -7,6 +7,7 @@ import type { MockClock, TestBody } from 'claude-code/testing'
 import type { ModelForkResult, On } from 'claude-code'
 
 import { SCHEMA } from '../hooks/logbook'
+import { DIGEST_TRANSCRIPT } from './fixtures/digest'
 import { base64Of } from './fakes'
 import { TRANSCRIPT_LINES } from './fixtures/transcript'
 
@@ -59,6 +60,8 @@ type World = {
   /** The context window as the status line counts it, and what was loaded before the first prompt. */
   contextTokens: number
   preloadedTokens: number
+  /** The file listing shows folders too. */
+  listsFolders: boolean
 }
 
 /**
@@ -95,6 +98,7 @@ function standIn(on: On): World {
     toasts: [],
     contextTokens: 7_310,
     preloadedTokens: 0,
+    listsFolders: false,
   }
   const fail = (path: string) => {
     throw new Error(`ENOENT: ${path}`)
@@ -192,20 +196,25 @@ function standIn(on: On): World {
   })
   on('fs.exists', (_, e) => ({ value: world.files.has(fileKey(e.path)) }))
   on('fs.list', (_, e) => {
-    const names = [...world.files.keys()]
-      .filter(path => path.startsWith(`${fileKey(e.path)}/`) && !path.slice(fileKey(e.path).length + 1).includes('/'))
-      .map(path => path.slice(fileKey(e.path).length + 1))
+    const folder = `${fileKey(e.path)}/`
+    const inside = [...world.files.keys()].filter(path => path.startsWith(folder)).map(path => path.slice(folder.length))
+    const names = inside.filter(name => !name.includes('/'))
+    // Folders only where a test asks for them (the transcripts' projects folder).
+    const folders = world.listsFolders ? [...new Set(inside.filter(name => name.includes('/')).map(name => name.split('/')[0] ?? ''))] : []
 
-    return names.length === 0
+    return names.length + folders.length === 0
       ? fail(fileKey(e.path))
       : {
-          value: names.map(name => ({
-            name,
-            kind: 'file',
-            size: bytes(world.files.get(`${fileKey(e.path)}/${name}`) ?? ''),
-            mtimeMs: 1,
-            isLink: false,
-          })),
+          value: [
+            ...names.map(name => ({
+              name,
+              kind: 'file' as const,
+              size: bytes(world.files.get(`${folder}${name}`) ?? ''),
+              mtimeMs: 1,
+              isLink: false,
+            })),
+            ...folders.map(name => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 1, isLink: false })),
+          ],
         }
   })
   on('process.run', (_, e) => {
@@ -1190,5 +1199,39 @@ describe('learning from past sessions', () => {
       version: 1,
       sessions: { 'old-1': { mtimeMs: 1, preloaded: 20_000, prompts: [{ n: 1, context: 60_000, requests: 4, slip: 0 }] } },
     })
+  })
+})
+
+describe('learning from past transcripts', () => {
+  test('sums up each transcript once, newest first, and the mod\'s log only for a session whose transcript is gone', async ($, on) => {
+    const world = standIn(on)
+    world.listsFolders = true
+    world.files.set('/home/me/.claude/projects/p/old-2.jsonl', DIGEST_TRANSCRIPT)
+    // The mod logged old-2 too: its transcript speaks for it. old-1 has only its log.
+    world.files.set(`${DIR}/old-2.jsonl`, '{"kind":"prompt","promptNo":1,"contextAfterTokens":1,"requests":1}\n')
+    world.files.set(`${DIR}/old-1.jsonl`, '{"kind":"prompt","promptNo":1,"contextAfterTokens":60000,"requests":4}\n')
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await until(() => world.files.has(`${DIR}/history.json`) && world.store.get('learningSince') === 0)
+
+    const history = JSON.parse(world.files.get(`${DIR}/history.json`) ?? '{}') as { sessions: Record<string, Record<string, unknown>> }
+    expect(Object.keys(history.sessions).sort()).toEqual(['old-1', 'old-2'])
+    expect(history.sessions['old-2']).toMatchObject({ source: 'transcript', size: DIGEST_TRANSCRIPT.length, preloaded: 20_005 })
+    expect((history.sessions['old-2']?.prompts as unknown[]).length).toBe(4)
+    expect(history.sessions['old-1']).toMatchObject({ prompts: [{ n: 1, context: 60_000, requests: 4 }] })
+    expect(history.sessions['old-1']?.source).toBeUndefined()
+  })
+
+  test('while another session is reading the transcripts, it learns from what is saved and reads none', async ($, on) => {
+    const world = standIn(on)
+    world.listsFolders = true
+    world.files.set('/home/me/.claude/projects/p/old-2.jsonl', DIGEST_TRANSCRIPT)
+    world.store.set('learningSince', START - 60_000)
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await until(() => false, 300)
+
+    expect(world.files.has(`${DIR}/history.json`)).toBe(false)
+    expect(world.store.get('learningSince')).toBe(START - 60_000)
   })
 })

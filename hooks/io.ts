@@ -7,6 +7,7 @@
 // scripts/io.ps1 (Windows), each path and number passed as its own
 // argument. Where no process can be run it falls back to the file API.
 
+import { digestTranscript } from './digest'
 import type { Ports } from './ports'
 import { dedupe, parseReducedLines, parseTitle, parseTranscriptLines } from './transcript'
 import type { TranscriptEntry } from './transcript'
@@ -138,6 +139,31 @@ export async function readTranscript(
     // before it ran is a safe start for next time (a response read twice is
     // dropped by the callers' own de-duplication).
     return { entries: dedupe(parseReducedLines(run.stdout)), end: size, via: 'process' }
+  } catch {
+    return undefined
+  }
+}
+
+/** A digest of a whole transcript can take this long on a file of hundreds of megabytes. */
+const DIGEST_TIMEOUT_MS = 600_000
+
+/**
+ * The digest of a past transcript (see digest.ts): read whole where it is
+ * small enough, else through the helper. Undefined when it cannot be read.
+ */
+export async function readDigest(ports: Ports, host: Host, path: string, size: number): Promise<string | undefined> {
+  if (size <= FS_READ_LIMIT) {
+    try {
+      return digestTranscript(await ports.fs.readText(path))
+    } catch {
+      // Grew past the limit: use the helper.
+    }
+  }
+
+  try {
+    const run = await ports.run(helperArgv(host, ['digest', path]), { timeoutMs: DIGEST_TIMEOUT_MS })
+
+    return run.exitCode === 0 && !run.isStdoutTruncated ? run.stdout : undefined
   } catch {
     return undefined
   }

@@ -16,6 +16,19 @@
 #   io.sh titles <file>
 #       Prints the transcript's title lines (generated and /rename titles).
 #
+#   io.sh digest <file>
+#       Prints what the new-chat hint learns from a past transcript, one
+#       tab-separated line per event of the main conversation (subagents
+#       left out): A for a response (time, request id, input, cache
+#       creation, cache read, output), T for a Read, Edit, MultiEdit, Write
+#       or NotebookEdit call in it (tool, file path, offset, limit, pages),
+#       P for a turn's start (time, its origin: human for a prompt the person
+#       typed, else peer, task_notification and the like; the text, as the
+#       transcript escapes it, of a typed prompt only), I for an interrupt
+#       (time), C for a compaction (time).
+#       "-" for a missing field. hooks/profile.ts reads the same lines from
+#       a transcript small enough to read whole.
+#
 #   io.sh append <file>
 #       Appends standard input to <file>, creating its folder first.
 
@@ -77,6 +90,87 @@ case "$command" in
     grep -E '^\{"type":"(ai-title|custom-title)"' -- "$file" || true
     ;;
 
+  digest)
+    file=$2
+    awk '
+      # A quoted string field as the transcript escapes it: no unescaped quote inside.
+      function quoted(s, name) {
+        if (match(s, "\"" name "\":\"[^\"\\\\]*(\\\\.[^\"\\\\]*)*\"")) {
+          return substr(s, RSTART + length(name) + 4, RLENGTH - length(name) - 5)
+        }
+        return "-"
+      }
+      function number(s, name) {
+        if (match(s, "\"" name "\":[0-9]+")) {
+          return substr(s, RSTART + length(name) + 3, RLENGTH - length(name) - 3)
+        }
+        return "-"
+      }
+      # The time the line was written: its last "timestamp".
+      function stamp(s,    found) {
+        found = "-"
+        while (match(s, "\"timestamp\":\"[^\"]*\"")) {
+          found = substr(s, RSTART + 13, RLENGTH - 14)
+          s = substr(s, RSTART + RLENGTH)
+        }
+        return found
+      }
+      substr($0, 1, 20) == "{\"type\":\"api-request" { next }
+      {
+        # The first "isSidechain" on a line is its own; subagents are left out.
+        if (!match($0, "\"isSidechain\":(true|false)")) next
+        if (substr($0, RSTART + 14, 4) == "true") next
+      }
+      index($0, "\"type\":\"system\"") > 0 && index($0, "\"subtype\":\"compact_boundary\"") > 0 {
+        printf "C\t%s\n", stamp($0)
+        next
+      }
+      index($0, "\"type\":\"assistant\"") > 0 && index($0, "\"requestId\":\"") > 0 {
+        # The response usage is the last "usage" object on the line, as for assistant.
+        rest = $0
+        at = 0
+        while ((i = index(rest, "\"usage\":{")) > 0) {
+          at += i
+          rest = substr(rest, i + 1)
+        }
+        if (at == 0) next
+        usage = substr($0, at)
+        printf "A\t%s\t%s\t%s\t%s\t%s\t%s\n", stamp($0), quoted(usage, "requestId"), number(usage, "input_tokens"),
+          number(usage, "cache_creation_input_tokens"), number(usage, "cache_read_input_tokens"), number(usage, "output_tokens")
+        t = index($0, "\"type\":\"tool_use\"")
+        if (t > 0 && t < at) {
+          tool = substr($0, t, at - t)
+          name = quoted(tool, "name")
+          if (name == "Read" || name == "Edit" || name == "MultiEdit" || name == "Write" || name == "NotebookEdit") {
+            path = quoted(tool, "file_path")
+            if (path == "-") path = quoted(tool, "notebook_path")
+            printf "T\t%s\t%s\t%s\t%s\t%s\n", name, path, number(tool, "offset"), number(tool, "limit"), quoted(tool, "pages")
+          }
+        }
+        next
+      }
+      index($0, "\"type\":\"user\"") > 0 {
+        origin = quoted($0, "turnOrigin")
+        # A notice from a background task that names no origin starts a turn too.
+        if (origin == "-" && index($0, "\"content\":\"<task-notification>") > 0) origin = "task_notification"
+        if (origin != "-") {
+          if (origin == "human" && (index($0, "\"isMeta\":true") > 0 || index($0, "\"isCompactSummary\":true") > 0)) next
+          # The text only of what the person typed: other turns are not read.
+          text = "-"
+          if (origin == "human") {
+            text = quoted($0, "content")
+            if (text == "-" && match($0, "\"type\":\"text\",\"text\":\"[^\"\\\\]*(\\\\.[^\"\\\\]*)*\"")) {
+              text = substr($0, RSTART + 22, RLENGTH - 23)
+            }
+          }
+          printf "P\t%s\t%s\t%s\n", stamp($0), origin, text
+        } else if (index($0, "[Request interrupted by user") > 0) {
+          printf "I\t%s\n", stamp($0)
+        }
+      }
+    ' < "$file"
+    ;;
+
   append)
     file=$2
     mkdir -p -- "$(dirname -- "$file")"
@@ -84,7 +178,7 @@ case "$command" in
     ;;
 
   *)
-    echo "usage: io.sh assistant <file> <offset> | titles <file> | append <file>" >&2
+    echo "usage: io.sh assistant <file> <offset> | titles <file> | digest <file> | append <file>" >&2
     exit 2
     ;;
 esac

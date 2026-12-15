@@ -117,18 +117,18 @@ Long context (180k): answers may lose track of earlier details. A new chat from 
 
 Where a new chat is cheaper as well, the cost hint says both, if it fits.
 
-**Learned from your own sessions.** When a session starts, the mod reads the logs of your past sessions in the log folder, sums each one up once in `history.json`, and uses what they show in place of general assumptions, each figure only once enough history stands behind it:
+**Learned from your own sessions.** When a session starts, the mod reads your past sessions, sums each one up once in `history.json`, and uses what they show in place of general assumptions, each figure only once enough history stands behind it. It reads Claude Code's own transcripts, which hold every session on the computer, so a new install learns from the history already there; for a session whose transcript is gone, it reads the mod's own log instead. The first run reads them all, newest first, in the background (about a minute and a half for 4 GB of transcripts), saving as it goes; after that only new or changed sessions are read. Only one session at a time does the reading:
 
 | Figure | From | Needs |
 |---|---|---|
-| What a new chat reads back | How much a new chat's context grows in its first prompt beyond a usual prompt's growth: from chats started with a handoff once there are five, else from every new chat. It is added to where a new chat starts | 5 sessions |
+| What a new chat reads back | How much a new chat's context grows in its first prompt beyond a usual prompt's growth (from a transcript, what was preloaded is taken as the first request's context): from chats started with a handoff once there are five, else from every new chat. It is added to where a new chat starts | 5 sessions |
 | Requests per prompt | This session's own average once it has three prompts; before that, your history's | 20 prompts |
 | The chance the cache lapses | How often you have been away between prompts for longer than the cache lives (with keep-warm on, with its renewals). Each later prompt then writes the context again, which a smaller context makes cheaper | 20 gaps |
 | Prompts left | How many prompts sessions that got this far went on for. A payback after the session would likely have ended is no saving | 5 longer sessions |
 | Growth per prompt | This session's own median growth once it has three prompts, else your history's. It decides when the context is a prompt from where answers slip | 20 prompts |
 | Where answers slip | Signs, counted for each prompt: a file read again that was read before and not changed since, a prompt that corrects the last answer (it opens with a no, or says something was forgotten or missed), and a prompt you interrupted. The slip point is the smallest context size where prompts with a sign are clearly more common (half again, and at least 5 points) than in your smallest third of contexts, both in the next 25k and in everything above. Where enough history shows no such rise, the quality hint stays quiet | 120 prompts with the signs counted |
 
-Only the verdicts are kept: whether a prompt was a correction, never its text, and how many reads were repeats, never the files.
+Only the verdicts are kept: whether a prompt was a correction, never its text, and how many reads were repeats, never the files. A turn you did not type (a message from another session, a background task's notice) counts as a prompt, as the chart counts it, but its text is not read.
 
 In VS Code and the mobile apps, where no chart is drawn above the prompt, the same hint is a notice, once a session.
 
@@ -190,6 +190,7 @@ Set these with `/plugin` in Claude Code, or `claude plugin configure token-usage
 **Reads**
 
 - Claude Code's session transcripts under `~/.claude/projects/` (or `CLAUDE_CONFIG_DIR`), including subagents' transcripts and their `.meta.json` files (agent type and description). It takes only each model response's token counts, model and request ID, and the session title. Tool results are measured by size, never stored.
+- For the new-chat hint, every past session's transcript, once: each response's token counts and time, which files Read, Edit, Write and the like named, when each turn started and who started it, interrupts, compactions, and the text of prompts you typed, to tell a correction or a pasted handoff. What it keeps is in `history.json` (below): numbers only, no text and no file names.
 - Claude Code's own figures for the session: its cost count, and the context window by category as `/context` shows it.
 - Your theme, for the chart's colours: the `theme` setting, a custom theme's file under `~/.claude/themes/`, and for the `auto` theme the `COLORFGBG` variable, then the system setting (below).
 - The environment variables `HOME`, `USERPROFILE`, `OS` and `CLAUDE_CONFIG_DIR`, to find these folders.
@@ -204,7 +205,7 @@ Set these with `/plugin` in Claude Code, or `claude plugin configure token-usage
 | `pricing.js` | The price table the rows were priced with |
 | `viewer.html` | A copy of `assets/viewer.html`, refreshed when a session starts |
 | `settings.js` | Whether keep-warm and the automatic handoff are on, for the viewer's switches to show |
-| `history.json` | One short summary per past session, for the new-chat hint to learn from: per prompt its context size, requests, the gap before it and its count of slip signs. Rebuilt from the logs if deleted |
+| `history.json` | One short summary per past session, for the new-chat hint to learn from: per prompt its context size, requests, the gap before it and its count of slip signs. Rebuilt from the transcripts and logs if deleted |
 | `handoffs/<session>.md` | The handoff prompt for a new chat, once one is written: a summary of your conversation in the model's words, replaced each time. Written on `/token-anatomy handoff`, its button, and by the automatic handoff once you have turned that on |
 
 The viewer page itself writes one file there, `settings-request.json`, and only when you press one of its switches: the setting, the value asked for and the time. The mod reads it and nothing else acts on it. The page also asks the browser to remember the folder you chose, so a later visit needs no dialog.
@@ -213,7 +214,7 @@ It also keeps session titles in Claude Code's per-plugin store, so the viewer ca
 
 **Runs**, always with paths passed as arguments, never pasted into a command:
 
-- `scripts/io.sh` with `sh` (macOS, Linux) or `scripts/io.ps1` with PowerShell (Windows), to append rows to the log and to read transcripts larger than 4 MiB.
+- `scripts/io.sh` with `sh` (macOS, Linux) or `scripts/io.ps1` with PowerShell (Windows), to append rows to the log, to read transcripts larger than 4 MiB, and to digest past transcripts larger than that for the new-chat hint.
 - For the `auto` theme only: `defaults read -g AppleInterfaceStyle` (macOS), `gsettings get org.gnome.desktop.interface color-scheme` (GNOME) or `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize /v AppsUseLightTheme` (Windows).
 
 **Sends**, through Claude Code's own connection to the model the session already uses (`$.model.fork`), each holding what your last request held plus one fixed paragraph:

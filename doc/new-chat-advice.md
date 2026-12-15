@@ -77,7 +77,39 @@ Tool errors were checked as a sign and left out. In real history they did not ri
 
 ## 3. What is learned from your sessions
 
-When a session starts, the mod reads the logs of your past sessions in the log folder. It sums up each session once in `history.json`, and again only when that session's log changes. The current session is left out, since its own rows speak for it. Each figure is used only once enough history stands behind it. Below that, the hint works as before.
+When a session starts, the mod reads your past sessions and sums up each one once in `history.json`. It reads a session again only when it changes. The current session is left out, since its own rows speak for it. Each figure is used only once enough history stands behind it. Below that, the hint works as before.
+
+### Where the history comes from
+
+1. **Claude Code's transcripts** (`~/.claude/projects/<project>/<session>.jsonl`), which hold every session on the computer, including those from before the mod was installed. A new install therefore learns from day one, the slip signs included.
+2. **The mod's own log**, only for a session whose transcript is gone (Claude Code deletes old transcripts).
+
+Each transcript is first cut down to a **digest**: one tab-separated line per event of the main conversation, with subagents left out.
+
+| Line | Fields | Event |
+|---|---|---|
+| `A` | time, request id, input, cache creation, cache read, output | A model response |
+| `T` | tool, file path, offset, limit, pages | A Read, Edit, MultiEdit, Write or NotebookEdit call |
+| `P` | time, origin, text | A turn starts. The origin is `human` for a prompt you typed, else `peer` (another session), `task_notification` and the like. The text is kept only for a typed prompt |
+| `I` | time | An interrupt |
+| `C` | time | A compaction |
+
+The digest is then summed up per turn, the same way the chart numbers prompts:
+
+- **Context:** the last request's context.
+- **Requests:** the turn's distinct request ids.
+- **Gap:** the time from the last response before the turn to the turn's start.
+- **Slip signs:** repeat reads, a correction (typed prompts only) and an interrupt.
+
+A turn with no response, such as `/model`, is not counted. In a transcript, what was preloaded is taken as the first request's context.
+
+**Cost of reading.** A transcript of 4 MB or less is read whole by the mod itself (`hooks/digest.ts`). A larger one goes through the helper script's `digest` command (`scripts/io.sh` with awk on macOS and Linux, `scripts/io.ps1` on Windows), which streams the file and prints the same lines. `scripts/check-reader.mjs` holds both helpers to the same expected output.
+
+The first run reads every transcript in the background, newest first, and saves `history.json` after each large one, so an interrupted run keeps its progress. On a test machine that was 117 transcripts, 3.8 GB, in about 90 seconds. Later runs read only new or changed transcripts. While one session is reading (it notes the time in the plugin store, good for 30 minutes), another session started meanwhile learns from what is already saved and reads nothing.
+
+Checked against the mod's own logs for sessions that have both, the digest gives the same requests and context sizes, and the same prompt counts wherever the mod logged the whole session.
+
+### The figures
 
 | Figure | How it is learned | Needs | Used for |
 |---|---|---|---|
@@ -95,10 +127,13 @@ A chat counts as **started from a handoff** (`fromHandoff` on its first prompt r
 | File | What |
 |---|---|
 | `hooks/advice.ts` | The comparison, the hint's words and the notice |
-| `hooks/profile.ts` | Summing up sessions, learning the figures, and the correction and handoff checks |
-| `hooks/recorder.ts` | Counting repeat reads, marking corrections and handoff starts, and reading the log folder into `history.json` at session start |
+| `hooks/profile.ts` | Summing up log rows, learning the figures, and the correction and handoff checks |
+| `hooks/digest.ts` | Cutting a transcript down to a digest, and summing a digest up per turn |
+| `scripts/io.sh`, `scripts/io.ps1` | The `digest` command for transcripts over 4 MB |
+| `hooks/recorder.ts` | Counting repeat reads, marking corrections and handoff starts, and reading transcripts and logs into `history.json` at session start |
 | `hooks/rows.ts` | The new log fields: `repeatReads`, `isCorrection`, `fromHandoff` |
-| `tests/advice.test.ts`, `tests/profile.test.ts`, `tests/recorder.test.ts` | Worked examples of each rule |
+| `tests/advice.test.ts`, `tests/profile.test.ts`, `tests/digest.test.ts`, `tests/recorder.test.ts` | Worked examples of each rule |
+| `tests/fixtures/digest.ts` | A synthetic transcript with every case and trap, and the digest expected from it |
 
 ## Defaults and limits
 

@@ -7,7 +7,7 @@
 
 import type { ModelUsage, SessionCompactInput, TurnStepInput, TurnStepResult } from 'claude-code'
 
-import { readTitle, readTranscript, sizeOf, slashes } from './io'
+import { FS_READ_LIMIT, readDigest, readTitle, readTranscript, sizeOf, slashes } from './io'
 import type { Host } from './io'
 import { Logbook, segmentName } from './logbook'
 import type { Ports } from './ports'
@@ -19,6 +19,7 @@ import type { SettingsRequest } from './request'
 import { adviceFor, adviceNotice, isFresh, isHandoffWorthIt } from './advice'
 import { tokensShort } from './format'
 import { HANDOFF_PROMPT, failureText, handoffPath, textTokens } from './handoff'
+import { summariseDigest } from './digest'
 import { HISTORY_FILE, historyText, isCorrection, isFromHandoff, learnProfile, parseHistory, parseLogRows, summariseRows } from './profile'
 import type { Profile, SessionSummary } from './profile'
 import { FIVE_MINUTES, KEEP_WARM_ON, MAX_ROWS, ONE_HOUR, initialCache } from './state'
@@ -70,6 +71,11 @@ const WRITING_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
 
 /** What a tool call names, for telling a repeat read: kept in memory only. */
 export type ToolTarget = { path: string; range?: string }
+
+/** The plugin store's key for when a session started reading past transcripts. */
+const LEARNING_KEY = 'learningSince'
+/** Another session's reading is taken as still running for this long. */
+const LEARNING_CLAIM_MS = 30 * 60_000
 
 /** How many saved handoffs a first prompt is compared with, newest first. */
 const HANDOFFS_COMPARED = 30
@@ -199,7 +205,8 @@ export class Recorder {
       await logbook.refresh()
       await this.backfillTitles()
     })
-    void logbook.enqueue('learn from past sessions', () => this.learn())
+    // Off the log's queue: the first run can take minutes, and prompts must still be written.
+    void this.learn().catch(error => ports.debug(`token-usage-anatomy: learn from past sessions: ${String(error)}`))
 
     if ((await ports.state.sessionUsd.get()) === null) {
       const usage = await ports.session.usage()
@@ -470,68 +477,146 @@ export class Recorder {
       return false
     }
 
+    return isFromHandoff(text, await this.savedHandoffs())
+  }
+
+  /** The texts of the most recent handoffs saved in the log folder. */
+  private async savedHandoffs(): Promise<string[]> {
+    if (this.context === undefined) {
+      return []
+    }
+
     const { ports, logbook } = this.context
     const folder = `${logbook.dir}/handoffs`
+    const saved = (await ports.fs.list(folder).catch(() => []))
+      .filter(entry => entry.kind === 'file' && entry.name.endsWith('.md'))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, HANDOFFS_COMPARED)
 
-    try {
-      const saved = (await ports.fs.list(folder).catch(() => []))
-        .filter(entry => entry.kind === 'file' && entry.name.endsWith('.md'))
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(0, HANDOFFS_COMPARED)
-      const texts = await Promise.all(saved.map(entry => ports.fs.readText(`${folder}/${entry.name}`).catch(() => '')))
+    return Promise.all(saved.map(entry => ports.fs.readText(`${folder}/${entry.name}`).catch(() => '')))
+  }
 
-      return isFromHandoff(text, texts)
-    } catch (error) {
-      ports.debug(`token-usage-anatomy: compare with the saved handoffs: ${String(error)}`)
-
-      return false
+  /** Claude Code's transcripts of main conversations, newest first. */
+  private async transcripts(): Promise<Array<{ id: string; path: string; size: number; mtimeMs: number }>> {
+    if (this.context === undefined) {
+      return []
     }
+
+    const { ports, host } = this.context
+    const projects = `${host.claudeDir}/projects`
+    const found: Array<{ id: string; path: string; size: number; mtimeMs: number }> = []
+
+    for (const folder of await ports.fs.list(projects).catch(() => [])) {
+      if (folder.kind !== 'dir') {
+        continue
+      }
+
+      for (const file of await ports.fs.list(`${projects}/${folder.name}`).catch(() => [])) {
+        if (file.kind === 'file' && file.name.endsWith('.jsonl')) {
+          found.push({ id: file.name.slice(0, -'.jsonl'.length), path: `${projects}/${folder.name}/${file.name}`, size: file.size ?? 0, mtimeMs: file.mtimeMs ?? 0 })
+        }
+      }
+    }
+
+    return found.sort((a, b) => b.mtimeMs - a.mtimeMs)
   }
 
   /**
-   * Sums up each past session in the log folder once (again when its log
-   * changed), keeps the sums in history.json and learns from them all.
-   * This session is left out: its own rows speak for it.
+   * Sums up each past session once (again when it changed) and learns from
+   * them all: from Claude Code's transcripts, which hold every session on
+   * this computer, and from the mod's own log for a session whose transcript
+   * is gone. The sums are kept in history.json, so a transcript is read
+   * once; the first run reads them all, newest first, saving as it goes.
+   * One session at a time does the reading; another started meanwhile
+   * learns from what is saved. This session is left out: its own rows
+   * speak for it.
    */
   private async learn(): Promise<void> {
     if (this.context === undefined) {
       return
     }
 
-    const { ports, logbook } = this.context
+    const { ports, host, logbook } = this.context
     const path = `${logbook.dir}/${HISTORY_FILE}`
     const sessionId = await ports.session.id()
     const saved = (await ports.fs.exists(path)) ? parseHistory(await ports.fs.readText(path)) : {}
-    const sessions: Record<string, SessionSummary> = {}
-    let isChanged = false
+    const now = await ports.now()
+    const claimed = await ports.store.get(LEARNING_KEY)
 
-    for (const entry of await logbook.listSessions()) {
-      const known = saved[entry.id]
+    if (typeof claimed === 'number' && now - claimed < LEARNING_CLAIM_MS) {
+      this.learned = learnProfile(Object.entries(saved).filter(([id]) => id !== sessionId).map(([, summary]) => summary))
 
-      if (entry.id === sessionId) {
-        continue
-      }
-
-      if (known !== undefined && known.mtimeMs === entry.mtimeMs) {
-        sessions[entry.id] = known
-        continue
-      }
-
-      const texts: string[] = []
-
-      for (let segment = 1; segment <= entry.segments; segment += 1) {
-        texts.push(await ports.fs.readText(`${logbook.dir}/${segmentName(entry.id, segment, 'jsonl')}`).catch(() => ''))
-      }
-
-      sessions[entry.id] = summariseRows(texts.flatMap(parseLogRows), entry.mtimeMs)
-      isChanged = true
+      return
     }
 
-    if (isChanged || Object.keys(saved).length !== Object.keys(sessions).length) {
-      await ports.fs.write(path, historyText(sessions))
-    }
+    await ports.store.set(LEARNING_KEY, now)
 
-    this.learned = learnProfile(Object.values(sessions))
+    try {
+      const sessions: Record<string, SessionSummary> = {}
+      const handoffs = await this.savedHandoffs()
+      let isChanged = false
+
+      for (const transcript of await this.transcripts()) {
+        const known = saved[transcript.id]
+
+        if (transcript.id === sessionId) {
+          continue
+        }
+
+        if (known?.source === 'transcript' && known.size === transcript.size && known.mtimeMs === transcript.mtimeMs) {
+          sessions[transcript.id] = known
+          continue
+        }
+
+        const digest = await readDigest(ports, host, transcript.path, transcript.size)
+
+        if (digest === undefined) {
+          if (known !== undefined) {
+            sessions[transcript.id] = known
+          }
+
+          continue
+        }
+
+        sessions[transcript.id] = { ...summariseDigest(digest, transcript.mtimeMs, handoffs), source: 'transcript', size: transcript.size }
+        isChanged = true
+
+        // A long first run keeps what it has done so far.
+        if (transcript.size > FS_READ_LIMIT) {
+          await ports.fs.write(path, historyText({ ...saved, ...sessions }))
+        }
+      }
+
+      for (const entry of await logbook.listSessions()) {
+        const known = saved[entry.id]
+
+        if (entry.id === sessionId || sessions[entry.id] !== undefined) {
+          continue
+        }
+
+        if (known !== undefined && known.source === undefined && known.mtimeMs === entry.mtimeMs) {
+          sessions[entry.id] = known
+          continue
+        }
+
+        const texts: string[] = []
+
+        for (let segment = 1; segment <= entry.segments; segment += 1) {
+          texts.push(await ports.fs.readText(`${logbook.dir}/${segmentName(entry.id, segment, 'jsonl')}`).catch(() => ''))
+        }
+
+        sessions[entry.id] = summariseRows(texts.flatMap(parseLogRows), entry.mtimeMs)
+        isChanged = true
+      }
+
+      if (isChanged || Object.keys(saved).length !== Object.keys(sessions).length) {
+        await ports.fs.write(path, historyText(sessions))
+      }
+
+      this.learned = learnProfile(Object.values(sessions))
+    } finally {
+      await ports.store.set(LEARNING_KEY, 0)
+    }
   }
 
   async compacted(
