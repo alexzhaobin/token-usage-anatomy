@@ -70,14 +70,14 @@ type World = {
  */
 const fileKey = (path: string): string => path.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
 
-function standIn(on: On): World {
+function standIn(on: On, now = START): World {
   const world: World = {
     files: new Map(),
     engineUsd: 0,
     isBroken: false,
     logs: [],
     usages: [],
-    clock: mock.clock(on, { now: START }),
+    clock: mock.clock(on, { now }),
     store: new Map(),
     model: 'claude-opus-5-5',
     surfaces: [],
@@ -373,8 +373,9 @@ describe('options', () => {
       await until(() => promptRows(world).length > 0)
 
       const rows = rowsOf(world)
-      expect(rows.map(row => row.kind)).toEqual(['request', 'prompt'])
-      expect(rows[1]).toMatchObject({ prompt: hostile, label: 'Why does </script><!-- break pages?' })
+      // Where this run of the mod began, then the request and its prompt.
+      expect(rows.map(row => row.kind)).toEqual(['start', 'request', 'prompt'])
+      expect(rows[2]).toMatchObject({ prompt: hostile, label: 'Why does </script><!-- break pages?' })
 
       const copy = world.files.get(`${DIR}/data/session-1.js`) ?? ''
       expect(copy.includes('</script>')).toBe(false)
@@ -1202,6 +1203,176 @@ describe('learning from past sessions', () => {
   })
 })
 
+/** The day after the digest fixture's conversation: what it holds is the past. */
+const NEXT_DAY = Date.parse('2026-12-02T00:00:00.000Z')
+
+/** A prompt row as the mod wrote it in an earlier run of the session. */
+const earlier = (promptNo: number, at: string, label: string, requests: number[][]): string =>
+  JSON.stringify({
+    schema: SCHEMA,
+    kind: 'prompt',
+    at,
+    promptNo,
+    label,
+    durationMs: 9_000,
+    requests: requests.length,
+    inputTokens: 10,
+    cacheReadTokens: 5_000,
+    cacheCreationTokens: 2_000,
+    outputTokens: 300,
+    reasoningTokens: 120,
+    answerTokens: 180,
+    contextAfterTokens: 12_000,
+    contextWindow: 1_000_000,
+    requestDetail: requests,
+    estCostParts: { input: 0.00004, cacheRead: 0.001, cacheWrite: 0.016, reasoning: 0.0024, answer: 0.0036 },
+    estCostUsd: 0.02304,
+    sessionCostDeltaUsd: 0.02304,
+    unattributedUsd: 0,
+    overUsd: 0,
+  })
+
+/** The band's bars, each time the mod sets them. */
+function barsOf(on: On): Array<Array<Record<string, unknown>>> {
+  const bars: Array<Array<Record<string, unknown>>> = []
+  on('state.set', ($, e, next) => {
+    if (e.plugin === 'token-usage-anatomy' && e.key === 'rows') {
+      // Shaped state: the bars sit under the shape's tag.
+      bars.push((e.value as { value: Array<Record<string, unknown>> }).value)
+    }
+
+    return next(e)
+  })
+
+  return bars
+}
+
+describe('a chat opened again', () => {
+  test('a resumed chat gets its bars back, and its prompts carry on from where they stopped', async ($, on) => {
+    const world = standIn(on, NEXT_DAY)
+    world.listsFolders = true
+    world.files.set(TRANSCRIPT, lines(0, 2))
+    // Two runs under an earlier version, which numbered from 1 again in each.
+    world.files.set(
+      LOG,
+      [
+        earlier(1, '2026-12-01T09:00:00.000Z', 'Explain the log fields', [[10, 2_000, 5_000, 300]]),
+        earlier(2, '2026-12-01T09:10:00.000Z', 'Fix the parser', [[10, 2_000, 7_000, 300]]),
+        earlier(1, '2026-12-01T15:00:00.000Z', 'Add tests', [[10, 3_000, 9_000, 300]]),
+      ].join('\n') + '\n',
+    )
+    const bars = barsOf(on)
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await $.classic.SessionStart({ source: 'resume', transcript_path: TRANSCRIPT })
+    await until(() => bars.length > 0)
+
+    expect(bars.at(-1)?.map(bar => [bar.n, bar.label])).toEqual([
+      [1, 'Explain the log fields'],
+      [2, 'Fix the parser'],
+      [3, 'Add tests'],
+    ])
+    expect(bars.at(-1)?.[2]).toMatchObject({ tokens: { input: 10, cacheRead: 5_000, cacheWrite: 2_000, reasoning: 120, answer: 180 }, context: { tokens: 12_000, window: 1_000_000 } })
+    // Nothing to rebuild: the log held every prompt.
+    expect(promptRows(world)).toHaveLength(3)
+
+    await $.turn.start({ turnId: 't1', text: 'And now the docs' })
+    await drain($.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 }))
+    await $.turn.complete({ turnId: 't1', reason: 'answer', answer: '', durationMs: 9, isAborted: false, usage: USAGE_A })
+    // The transcript holds no response of this run: the mod stops waiting for it.
+    await world.clock.advance(2_000)
+    await until(() => promptRows(world).length > 3)
+
+    // The last request before had left 12,000 tokens cached; this one read 5,000.
+    expect(promptRows(world).at(-1)).toMatchObject({ promptNo: 4, cacheMissRequests: 1, cacheLostTokens: 7_000 })
+    expect(bars.at(-1)?.map(bar => bar.n)).toEqual([1, 2, 3, 4])
+    // Each run of the mod over the session leaves a mark where it began.
+    expect(rowsOf(world).filter(row => row.kind === 'start')).toHaveLength(1)
+  })
+
+  test('a chat from before the mod was installed: its prompts are rebuilt from the transcript, marked as such', async ($, on) => {
+    const world = standIn(on, NEXT_DAY)
+    world.listsFolders = true
+    world.files.set(TRANSCRIPT, DIGEST_TRANSCRIPT)
+    const bars = barsOf(on)
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await until(() => bars.length > 0)
+
+    const rebuilt = promptRows(world)
+    expect(rebuilt.map(row => [row.promptNo, row.source, row.requests])).toEqual([
+      [1, 'transcript', 3],
+      [2, 'transcript', 1],
+      [3, 'transcript', 1],
+      [4, 'transcript', 1],
+    ])
+    expect(rebuilt[0]).toMatchObject({ schema: SCHEMA, at: '2026-12-01T10:00:12.000Z', label: 'Pick up the handoff: "timestamp":"x" an…', cacheWrite5mTokens: 1_000, reasoningTokens: 30 })
+    expect(rebuilt[0]).not.toHaveProperty('unattributedUsd')
+    expect(bars.at(-1)?.map(bar => [bar.n, bar.isRebuilt])).toEqual([
+      [1, true],
+      [2, true],
+      [3, true],
+      [4, true],
+    ])
+    // The viewer's copy holds them too.
+    expect((world.files.get(`${DIR}/data/session-1.js`) ?? '').includes('\\"source\\":\\"transcript\\"')).toBe(true)
+
+    await $.turn.start({ turnId: 't1', text: 'Carry on' })
+    await drain($.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 }))
+    await $.turn.complete({ turnId: 't1', reason: 'answer', answer: '', durationMs: 9, isAborted: false, usage: USAGE_A })
+    await world.clock.advance(2_000)
+    await until(() => promptRows(world).length > 4)
+
+    expect(promptRows(world).at(-1)).toMatchObject({ promptNo: 5, label: 'Carry on' })
+    expect(promptRows(world).at(-1)).not.toHaveProperty('source')
+    expect(bars.at(-1)?.at(-1)).toMatchObject({ n: 5, label: 'Carry on' })
+    expect(bars.at(-1)?.at(-1)).not.toHaveProperty('isRebuilt')
+  })
+
+  test('a prompt sent straight away still takes its number after the past, and nothing is rebuilt twice', async ($, on) => {
+    const world = standIn(on, NEXT_DAY)
+    world.listsFolders = true
+    world.files.set(TRANSCRIPT, DIGEST_TRANSCRIPT)
+
+    // No wait for the past to be read.
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await $.turn.start({ turnId: 't1', text: 'Carry on' })
+    await drain($.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 }))
+    await $.turn.complete({ turnId: 't1', reason: 'answer', answer: '', durationMs: 9, isAborted: false, usage: USAGE_A })
+    await world.clock.advance(2_000)
+    await until(() => promptRows(world).length > 4)
+
+    expect(promptRows(world).map(row => [row.promptNo, row.source])).toEqual([
+      [1, 'transcript'],
+      [2, 'transcript'],
+      [3, 'transcript'],
+      [4, 'transcript'],
+      [5, undefined],
+    ])
+  })
+
+  test('a hot reload is no new start: what the session recorded stays as it is', async ($, on) => {
+    const world = standIn(on, NEXT_DAY)
+    world.listsFolders = true
+    world.files.set(TRANSCRIPT, lines(0, 2))
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await $.turn.start({ turnId: 't1', text: 'Explain the log fields' })
+    await drain($.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 }))
+    await $.turn.complete({ turnId: 't1', reason: 'answer', answer: '', durationMs: 9, isAborted: false, usage: USAGE_A })
+    await world.clock.advance(2_000)
+    await until(() => promptRows(world).length > 0)
+
+    // The transcript now holds a past the log lacks, and the module starts again.
+    world.files.set(TRANSCRIPT, DIGEST_TRANSCRIPT)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await until(() => false, 300)
+
+    expect(promptRows(world)).toHaveLength(1)
+    expect(rowsOf(world).filter(row => row.kind === 'start')).toHaveLength(1)
+  })
+})
+
 describe('learning from past transcripts', () => {
   test('sums up each transcript once, newest first, and the mod\'s log only for a session whose transcript is gone', async ($, on) => {
     const world = standIn(on)
@@ -1220,6 +1391,44 @@ describe('learning from past transcripts', () => {
     expect((history.sessions['old-2']?.prompts as unknown[]).length).toBe(4)
     expect(history.sessions['old-1']).toMatchObject({ prompts: [{ n: 1, context: 60_000, requests: 4 }] })
     expect(history.sessions['old-1']?.source).toBeUndefined()
+  })
+
+  test('a past chat the mod never recorded is rebuilt for the viewer, once its transcript has been quiet for an hour', async ($, on) => {
+    const world = standIn(on, NEXT_DAY)
+    world.listsFolders = true
+    world.files.set('/home/me/.claude/projects/p/old-2.jsonl', DIGEST_TRANSCRIPT)
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await until(() => world.files.has(`${DIR}/history.json`) && world.store.get('learningSince') === 0)
+
+    const rebuilt = rowsOf(world, `${DIR}/old-2.jsonl`).filter(row => row.kind === 'prompt')
+    expect(rebuilt.map(row => [row.promptNo, row.source])).toEqual([
+      [1, 'transcript'],
+      [2, 'transcript'],
+      [3, 'transcript'],
+      [4, 'transcript'],
+    ])
+    const history = JSON.parse(world.files.get(`${DIR}/history.json`) ?? '{}') as { sessions: Record<string, Record<string, unknown>> }
+    expect(history.sessions['old-2']).toMatchObject({ source: 'transcript', imported: true })
+    // Listed by when it last ran, not by when its rows were written.
+    const lastRan = Date.parse('2026-12-01T11:20:02.000Z')
+    expect(world.store.get('imported')).toMatchObject({ 'old-2': { at: lastRan } })
+    expect((world.files.get(`${DIR}/usage-index.js`) ?? '').includes(`\\"mtimeMs\\":${lastRan}`)).toBe(true)
+  })
+
+  test('a transcript written to in the last hour is left alone: its session may be running', async ($, on) => {
+    // The stand-in's files were all last written at time 1; an hour has not passed.
+    const world = standIn(on, 60_000)
+    world.listsFolders = true
+    world.files.set('/home/me/.claude/projects/p/old-2.jsonl', DIGEST_TRANSCRIPT)
+
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
+    await until(() => world.files.has(`${DIR}/history.json`) && world.store.get('learningSince') === 0)
+
+    expect(world.files.has(`${DIR}/old-2.jsonl`)).toBe(false)
+    const history = JSON.parse(world.files.get(`${DIR}/history.json`) ?? '{}') as { sessions: Record<string, Record<string, unknown>> }
+    expect(history.sessions['old-2']).toMatchObject({ source: 'transcript' })
+    expect(history.sessions['old-2']).not.toHaveProperty('imported')
   })
 
   test('while another session is reading the transcripts, it learns from what is saved and reads none', async ($, on) => {

@@ -141,6 +141,16 @@ What the hint leaves out: what the old conversation knows that 600 words do not 
 
 How the hint decides, the formulas and every threshold: [doc/new-chat-advice.md](doc/new-chat-advice.md).
 
+### Chats from before the mod, and chats opened again
+
+**A chat opened again** (`claude --resume`, `claude --continue`) gets its bars back above the prompt, drawn from the log, and its prompts carry on from the number they stopped at. The next request's cache miss is told from what the last request before had left cached, so a chat picked up the next day shows what it sent again.
+
+**A chat from before the mod was installed** is rebuilt from Claude Code's own transcript, which holds every request's token counts, model, cache writes and time. When you open such a chat again, its prompts are in the chart at once. Every other past chat is rebuilt in the background when a session starts, in the same reading the new-chat hint learns from, so the viewer shows the history from before the install too. A transcript written to in the last hour is left alone, since its session may be running, and each transcript is rebuilt once.
+
+A rebuilt prompt is marked: a line under the bars names them, the viewer draws them fainter, lists them as `transcript` in its table and says so in its notes. Its tokens and its list-price cost are each request's, priced as any other. It lacks what only the mod sees as it happens: the check against Claude Code's own cost count (so nothing is "unattributed"), tool result sizes, snapshots of the context window, and thinking where the API did not report it.
+
+The mod's own rows always win. A prompt the log holds is never rebuilt, and neither is a turn the mod was running for and did not write (a message from another session answered in one line, say): its cost is already in the next row, as "unattributed", and a rebuilt row would count it twice.
+
 ### The viewer page
 
 `viewer.html` sits in the log folder and opens in any browser, offline. It reads the whole history:
@@ -190,6 +200,7 @@ Set these with `/plugin` in Claude Code, or `claude plugin configure token-usage
 
 - Claude Code's session transcripts under `~/.claude/projects/` (or `CLAUDE_CONFIG_DIR`), including subagents' transcripts and their `.meta.json` files (agent type and description). It takes only each model response's token counts, model and request ID, and the session title. Tool results are measured by size, never stored.
 - For the new-chat hint, every past session's transcript, once: each response's token counts and time, which files Read, Edit, Write and the like named, when each turn started and who started it, interrupts, compactions, and the text of prompts you typed, to tell a correction or a pasted handoff. What it keeps is in `history.json` (below): numbers only, no text and no file names.
+- From the same reading, for the prompts a session's log lacks (see [above](#chats-from-before-the-mod-and-chats-opened-again)): each response's model, thinking tokens, cache write split, speed and where it ran, and its subagents' transcripts. A rebuilt prompt's row holds the first 2,000 characters of a prompt you typed, as any row does, unless `includePromptText` is off.
 - Claude Code's own figures for the session: its cost count, and the context window by category as `/context` shows it.
 - Your theme, for the chart's colours: the `theme` setting, a custom theme's file under `~/.claude/themes/`, and for the `auto` theme the `COLORFGBG` variable, then the system setting (below).
 - The environment variables `HOME`, `USERPROFILE`, `OS` and `CLAUDE_CONFIG_DIR`, to find these folders.
@@ -198,7 +209,7 @@ Set these with `/plugin` in Claude Code, or `claude plugin configure token-usage
 
 | File | Contents |
 | --- | --- |
-| `<session>.jsonl` | One JSON row per prompt (and per request, if `recordRequests` is on), plus context snapshots, compactions, keep-warm requests and the session title. A new file, `<session>.2.jsonl`, `.3.jsonl` and so on, starts before one would pass 2 MiB |
+| `<session>.jsonl` | One JSON row per prompt (and per request, if `recordRequests` is on), plus context snapshots, compactions, keep-warm requests, the session title and a mark each time the mod starts over the session. A prompt rebuilt from the transcript carries `"source": "transcript"`. A session rebuilt long after it ran gets its file then. A new file, `<session>.2.jsonl`, `.3.jsonl` and so on, starts before one would pass 2 MiB |
 | `data/<session>.js` | The same rows for the viewer, which cannot read `.jsonl` files from disk. Text is escaped so no prompt can break the page |
 | `usage-index.js` | The list of sessions, newest first |
 | `pricing.js` | The price table the rows were priced with |
@@ -209,11 +220,11 @@ Set these with `/plugin` in Claude Code, or `claude plugin configure token-usage
 
 The viewer page itself writes one file there, `settings-request.json`, and only when you press one of its switches: the setting, the value asked for and the time. The mod reads it and nothing else acts on it. The page also asks the browser to remember the folder you chose, so a later visit needs no dialog.
 
-It also keeps session titles in Claude Code's per-plugin store, so the viewer can name sessions, and when you last answered each of the two offers, so each waits a day before it asks again, and the time of the last request it took from the viewer's switches, so no session takes one twice. Turning keep-warm or the automatic handoff on or off from the chart or a command changes its setting where Claude Code lists it in `/config`; where it does not, the choice is kept in the same store.
+It also keeps session titles in Claude Code's per-plugin store, so the viewer can name sessions, when each session rebuilt from its transcript last ran, so the viewer lists it by that date, and when you last answered each of the two offers, so each waits a day before it asks again, and the time of the last request it took from the viewer's switches, so no session takes one twice. Turning keep-warm or the automatic handoff on or off from the chart or a command changes its setting where Claude Code lists it in `/config`; where it does not, the choice is kept in the same store.
 
 **Runs**, always with paths passed as arguments, never pasted into a command:
 
-- `scripts/io.sh` with `sh` (macOS, Linux) or `scripts/io.ps1` with PowerShell (Windows), to append rows to the log, to read transcripts larger than 4 MiB, and to digest past transcripts larger than that for the new-chat hint.
+- `scripts/io.sh` with `sh` (macOS, Linux) or `scripts/io.ps1` with PowerShell (Windows), to append rows to the log, to read transcripts larger than 4 MiB, and to digest past transcripts larger than that for the new-chat hint and for rebuilding the prompts a log lacks.
 - For the `auto` theme only: `defaults read -g AppleInterfaceStyle` (macOS), `gsettings get org.gnome.desktop.interface color-scheme` (GNOME) or `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize /v AppsUseLightTheme` (Windows).
 
 **Sends**, through Claude Code's own connection to the model the session already uses (`$.model.fork`), each holding what your last request held plus one fixed paragraph:
@@ -231,6 +242,7 @@ It also keeps session titles in Claude Code's per-plugin store, so the viewer ca
 - **Keep-warm and handoff requests** are priced like any other request and kept out of the prompts' bars: each has its own row, and the next prompt's row carries their count and price (`keepWarmRequests`, `keepWarmCostUsd`, `handoffCostUsd`). A handoff's row holds the request's tokens and the prompt's length, never its text.
 - **The new-chat hint** compares only what the context costs each way, since the work itself costs the same. Carrying on: the next request reads the context (or writes it again, if the cache is cold), and so does every request after. A new chat: the handoff request (a read of this context and about 2,000 output tokens; nothing if one is saved), then a first write of what is preloaded plus the handoff plus what a new chat reads back, then reads of that. The first request of each later prompt, both ways, writes its context again with the learned chance of a lapse. The payback is the number of prompts, at the average requests per prompt, until the second total is the smaller, and it must come within the prompts a session like this one usually still has to come. Past where a context counts as long, or a prompt from it, it is shown whatever the payback, for the answers' sake. Growth is left out of the cost: both chats grow by the same work. It is shown only once the context, the preloaded part, the model and the cache's lifetime are all known.
 - **Unattributed**: after each prompt the mod compares its total with Claude Code's own cost count. A shortfall (from background calls that leave no transcript entry, for example) is drawn as "unattributed"; an excess is noted. Neither is hidden.
+- **Rebuilt prompts** take every figure from the transcript: the same token counts, cache write split, speed and model a recorded prompt is enriched with, priced the same way, and each subagent request under the prompt that was the latest when it was answered. The viewer numbers a session's prompts in the order they were sent, whatever order their rows were written in, and where a rebuilt row and a recorded one list the same request, it counts the recorded one.
 
 ## Uninstall
 

@@ -185,6 +185,31 @@ writeFileSync(join(logs, 'data', 'sess-a.2.js'), dataStatement('sess-a', segment
 const opened = join(work, 'sess-x.jsonl')
 writeFileSync(opened, jsonl([prompt(1, '2026-01-03T09:00:00.000Z'), prompt(2, '2026-01-03T09:05:00.000Z')]))
 
+// A chat the mod met mid-way and that was resumed: an earlier version
+// numbered from 1 again in each process, and the prompts from before the
+// mod are rebuilt from the transcript, written after the ones it recorded.
+// One rebuilt row repeats a recorded prompt (its requests are the same) and
+// must not be counted.
+const rebuilt = (n, at, extra = {}) => {
+  const row = prompt(n, at, { source: 'transcript', label: `Rebuilt ${n}`, ...extra })
+  for (const field of ['turnId', 'reason', 'effort', 'tools', 'toolResultTokensEst', 'unattributedUsd', 'overUsd', 'contextWindow', 'contextAfterTokens']) delete row[field]
+  return row
+}
+const resumed = join(work, 'sess-r.jsonl')
+writeFileSync(
+  resumed,
+  jsonl([
+    { kind: 'context', at: '2026-01-04T10:00:00.000Z', promptNo: 0, model: 'claude-opus-5-5', window: 1_000_000, totalTokens: 60_000, maxTokens: 1_000_000, preloadedTokens: 20_000, categories: [{ name: 'Messages', tokens: 40_000, kind: 'used' }] },
+    prompt(1, '2026-01-04T10:05:00.000Z', { label: 'First recorded', requestDetail: warm(3) }),
+    prompt(2, '2026-01-04T10:10:00.000Z', { label: 'Second recorded', requestDetail: warm(4) }),
+    // Resumed the next day.
+    prompt(1, '2026-01-05T08:00:00.000Z', { label: 'After the resume', requestDetail: warm(5) }),
+    rebuilt(1, '2026-01-04T09:00:00.000Z', { requestDetail: warm(1) }),
+    rebuilt(2, '2026-01-04T09:30:00.000Z', { requestDetail: warm(2) }),
+    rebuilt(3, '2026-01-04T10:04:59.000Z', { label: 'A copy', requestDetail: warm(3) }),
+  ]),
+)
+
 // ------------------------------------------------------------ the browser
 
 function findBrowser() {
@@ -568,6 +593,29 @@ try {
   check('insights: the context re-sent with every request', /re-sends the conversation: 318k input tokens went through a context that peaked at 55k/.test(resent), resent)
   check('insights: none about data the rows do not hold (no snapshot, no subagents)', !/Before the first prompt/.test(resent) && !/Subagents/.test(resent), resent)
   await noBadNumbers('opened file')
+
+  // A resumed chat with prompts rebuilt from the transcript.
+  await visit('')
+  const input2 = await cdp.send('Runtime.evaluate', { expression: `document.getElementById('file-input')` })
+  await cdp.send('DOM.setFileInputFiles', { files: [resumed], objectId: input2.result.objectId })
+  await cdp.until(`document.getElementById('session').value === 'sess-r'`, 'the resumed session')
+  check('a rebuilt prompt that repeats a recorded one is not counted', (await cdp.eval(`document.querySelector('#tiles .tile:nth-child(2) .value').textContent`)) === '5')
+  await cdp.eval(`document.getElementById('table-prompts').open = true`)
+  await cdp.until(`!!document.querySelector('#table-prompts table')`, 'the resumed session’s prompt table')
+  const order = await cdp.eval(`[...document.querySelectorAll('#table-prompts tbody tr')].map(r => r.children[0].textContent + ' ' + r.children[2].textContent + ' ' + r.lastElementChild.textContent).join(' | ')`)
+  check(
+    'prompts are numbered in the order they were sent, rebuilt ones first where they came first',
+    order === '#1 Rebuilt 1 transcript | #2 Rebuilt 2 transcript | #3 First recorded recorded | #4 Second recorded recorded | #5 After the resume recorded',
+    order,
+  )
+  check('the table says which prompts were rebuilt', (await cdp.eval(`document.querySelector('#table-prompts thead th:last-child').textContent`)) === 'Source')
+  const faint = await cdp.eval(`[...document.querySelectorAll('#chart-prompts svg.chart rect[opacity]')].length`)
+  check('rebuilt prompts are drawn fainter in the first chart', faint > 0 && faint % 2 === 0, String(faint))
+  const rebuiltNote = await cdp.eval(`document.getElementById('notes').innerText`)
+  check('a note says what a rebuilt prompt holds and lacks', /2 prompts were rebuilt from Claude Code’s transcript/.test(rebuiltNote) && /check against Claude Code’s own cost count/.test(rebuiltNote), rebuiltNote)
+  const snapshots = await cdp.eval(`document.getElementById('chart-window')?.innerText || ''`)
+  check('a snapshot follows the last prompt sent before it', /After prompt 2/.test(snapshots) && !/Before the first prompt/.test(snapshots), snapshots.slice(0, 300))
+  await noBadNumbers('resumed session')
 } catch (error) {
   check('the checks ran to the end', false, String(error && error.stack ? error.stack : error))
 } finally {

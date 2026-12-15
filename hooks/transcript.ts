@@ -20,6 +20,9 @@ export type TranscriptEntry = Tokens & {
   cacheWrite1hTokens?: number
   isFast: boolean
   isUsOnly: boolean
+  /** When the line was written, and the model that answered: for rebuilding a past prompt. */
+  at?: number
+  model?: string
 }
 
 const count = (value: unknown): number | undefined =>
@@ -99,11 +102,21 @@ export function parseTranscriptLines(text: string): TranscriptEntry[] {
     const entry = entryFromUsage(usage, id, row.isSidechain === true)
 
     if (entry !== undefined) {
-      entries.push(entry)
+      entries.push({ ...entry, ...whenAndModel(row.timestamp, message?.model) })
     }
   }
 
   return entries
+}
+
+/** A line's time and model, each only where it has one. */
+function whenAndModel(timestamp: unknown, model: unknown): { at?: number; model?: string } {
+  const at = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN
+
+  return {
+    ...(Number.isFinite(at) ? { at } : {}),
+    ...(typeof model === 'string' && model !== '' && model !== '-' ? { model } : {}),
+  }
 }
 
 const reducedNumber = (field: string | undefined): number | undefined =>
@@ -112,8 +125,8 @@ const reducedNumber = (field: string | undefined): number | undefined =>
 /**
  * Reads the tab-separated lines scripts/io.sh and scripts/io.ps1 print for
  * a transcript too large to read whole: sidechain (1/0), id, input, cache
- * creation, cache read, output, thinking, 5m writes, 1h writes, speed, geo;
- * "-" for a field the entry lacked.
+ * creation, cache read, output, thinking, 5m writes, 1h writes, speed, geo,
+ * time, model; "-" for a field the entry lacked.
  */
 export function parseReducedLines(text: string): TranscriptEntry[] {
   const entries: TranscriptEntry[] = []
@@ -125,7 +138,7 @@ export function parseReducedLines(text: string): TranscriptEntry[] {
       continue
     }
 
-    const [side, id, input, creation, read, output, thinking, w5m, w1h, speed, geo] = fields
+    const [side, id, input, creation, read, output, thinking, w5m, w1h, speed, geo, time, model] = fields
     const inputTokens = reducedNumber(input)
     const outputTokens = reducedNumber(output)
 
@@ -145,6 +158,7 @@ export function parseReducedLines(text: string): TranscriptEntry[] {
       cacheWrite1hTokens: reducedNumber(w1h),
       isFast: speed === 'fast',
       isUsOnly: geo === 'us',
+      ...whenAndModel(time, model),
     })
   }
 

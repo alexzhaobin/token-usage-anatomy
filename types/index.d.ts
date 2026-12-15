@@ -58,6 +58,12 @@ export type CostRow = {
    * past its lifetime, where it would otherwise have written them again.
    */
   cacheKept?: number
+  /**
+   * The bar was rebuilt from Claude Code's transcript: the prompt was sent
+   * before the mod was recording. Its tokens and list-price cost are the
+   * transcript's; nothing checks them against Claude Code's own cost count.
+   */
+  isRebuilt?: boolean
 }
 
 /** When the prompt cache goes cold, for the countdown. */

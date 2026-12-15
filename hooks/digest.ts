@@ -5,7 +5,12 @@
 // event of the main conversation, the same lines scripts/io.sh and io.ps1
 // print with their `digest` command:
 //
-//   A  time  request id  input  cache creation  cache read  output   a response
+//   A  time  request id  input  cache creation  cache read  output   a response, and then what
+//      thinking  5m writes  1h writes  speed  geo  model  tool        rebuilding a prompt needs:
+//                                                                    thinking tokens, the cache
+//                                                                    write split, speed, where it
+//                                                                    ran, the model, and 1 where
+//                                                                    the line holds a tool call
 //   T  tool  file path  offset  limit  pages                         a file tool call in it
 //   P  time  origin  text, as the transcript escapes it              a turn's start: typed (human),
 //                                                                    or from elsewhere (peer, task_notification…),
@@ -16,7 +21,8 @@
 // The digest is then summed up like a session's log rows (profile.ts): per
 // prompt its context, requests, the gap before it and its slip signs. The
 // prompt's text is read only to tell a correction or a handoff, and kept
-// nowhere.
+// nowhere. history.ts reads the same digest to rebuild the prompts the mod
+// did not record.
 
 import { isCorrection, isFromHandoff } from './profile'
 import type { PromptPoint, SessionSummary } from './profile'
@@ -72,10 +78,26 @@ function digestLine(line: string): string[] {
     }
 
     const usage = line.slice(at)
-    const out = [
-      ['A', stamp(line), quoted(usage, 'requestId'), number(usage, 'input_tokens'), number(usage, 'cache_creation_input_tokens'), number(usage, 'cache_read_input_tokens'), number(usage, 'output_tokens')].join('\t'),
-    ]
     const t = line.indexOf('"type":"tool_use"')
+    const out = [
+      [
+        'A',
+        stamp(line),
+        quoted(usage, 'requestId'),
+        number(usage, 'input_tokens'),
+        number(usage, 'cache_creation_input_tokens'),
+        number(usage, 'cache_read_input_tokens'),
+        number(usage, 'output_tokens'),
+        number(usage, 'thinking_tokens'),
+        number(usage, 'ephemeral_5m_input_tokens'),
+        number(usage, 'ephemeral_1h_input_tokens'),
+        quoted(usage, 'speed'),
+        quoted(usage, 'inference_geo'),
+        // The first "model" on a response's line is the model that answered.
+        quoted(line, 'model'),
+        t >= 0 && t < at ? '1' : '0',
+      ].join('\t'),
+    ]
 
     if (t >= 0 && t < at) {
       const tool = line.slice(t, at)

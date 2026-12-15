@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { barCells, barCount, cacheText, contextLine, preloadedLine, requestLabel, segmentValues, viewerHref } from '../hooks/band'
+import { barCells, barCount, cacheText, contextLine, preloadedLine, rebuiltLine, requestLabel, segmentValues, viewerHref } from '../hooks/band'
 import { countdown, money, percent, tokensShort } from '../hooks/format'
 import {
   customSlug,
@@ -128,6 +128,19 @@ describe('bars', () => {
     expect(contextLine(context, 80)).toBe('Context now 88k (8.8% of 1M) · re-sent with every request, so bars add up')
     expect(contextLine(context, 60)).toBe('Context now 88k (8.8% of 1M) · re-sent with every request')
     expect(contextLine(context, 30)).toBe('Context now 88k (8.8% of 1M)')
+  })
+
+  test('bars rebuilt from the transcript are named, and why; nothing where every bar was recorded', () => {
+    const rebuilt = (n: number): CostRow => ({ ...row(n, `#${n}`), isRebuilt: true })
+
+    expect(rebuiltLine(ROWS, 130)).toBeUndefined()
+    expect(rebuiltLine([rebuilt(1), rebuilt(2), rebuilt(3), row(4, 'Add tests')], 130)).toBe(
+      '#1–#3 rebuilt from the transcript: sent before the mod was recording, so not checked against Claude Code’s own cost count',
+    )
+    expect(rebuiltLine([rebuilt(1), rebuilt(2), row(3, 'Add tests')], 80)).toBe('#1–#2 rebuilt from the transcript: sent before the mod was recording')
+    expect(rebuiltLine([rebuilt(7), row(8, 'Add tests')], 40)).toBe('#7 rebuilt from the transcript')
+    // Not next to one another: counted, not listed.
+    expect(rebuiltLine([rebuilt(1), row(2, 'Fix the parser'), rebuilt(3)], 40)).toBe('2 bars rebuilt from the transcript')
   })
 
   test('each bar counts its requests; bars from an earlier version show none', () => {

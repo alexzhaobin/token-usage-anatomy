@@ -43,6 +43,8 @@ export type SessionSummary = {
   /** Summed up from Claude Code's transcript (else from the mod's own log), and that file's size. */
   source?: 'transcript'
   size?: number
+  /** The prompts its log lacked have been rebuilt from the transcript (see history.ts). */
+  imported?: boolean
   /** What was loaded before the first prompt. */
   preloaded?: number
   /** Its first prompt was a handoff prompt pasted in. */

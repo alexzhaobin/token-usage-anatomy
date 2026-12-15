@@ -78,6 +78,13 @@ export function pricingScript(): string {
 
 export type Row = { kind: string; [field: string]: unknown }
 
+/**
+ * A session whose rows were rebuilt from its transcript long after it ran:
+ * when its last prompt ended, and its log's modification time once the
+ * rows were written.
+ */
+export type Imported = { at: number; mtimeMs: number }
+
 type Segment = { segment: number; size: number }
 
 /**
@@ -90,6 +97,7 @@ export class Logbook {
   private queue: Promise<void> = Promise.resolve()
   private readonly segments = new Map<string, Segment>()
   private titles: Record<string, string> = {}
+  private imports: Record<string, Imported> = {}
 
   constructor(
     private readonly ports: Ports,
@@ -110,6 +118,42 @@ export class Logbook {
 
   setTitles(titles: Record<string, string>): void {
     this.titles = titles
+  }
+
+  /**
+   * Sessions imported from their transcripts are listed by when they last
+   * ran, not by when their rows were written, until their log grows again.
+   */
+  setImports(imports: Record<string, Imported>): void {
+    this.imports = imports
+  }
+
+  /** A session's rows, every segment in order; none where it has no log. */
+  async readSegments(sessionId: string): Promise<string[]> {
+    const texts: string[] = []
+
+    for (let segment = 1; ; segment += 1) {
+      const path = `${this.dir}/${segmentName(sessionId, segment, 'jsonl')}`
+
+      if (!(await this.ports.fs.exists(path).catch(() => false))) {
+        return texts
+      }
+
+      texts.push(await this.ports.fs.readText(path).catch(() => ''))
+    }
+  }
+
+  /** When a session's log was last written to, as the folder lists it. */
+  async modifiedAt(sessionId: string): Promise<number | undefined> {
+    let latest: number | undefined
+
+    for (const entry of await this.ports.fs.list(this.dir).catch(() => [])) {
+      if (entry.kind === 'file' && parseSegmentName(entry.name)?.sessionId === sessionId) {
+        latest = Math.max(latest ?? 0, entry.mtimeMs)
+      }
+    }
+
+    return latest
   }
 
   private async currentSegment(sessionId: string): Promise<Segment> {
@@ -189,7 +233,11 @@ export class Logbook {
       })
     }
 
-    return [...sessions.values()]
+    return [...sessions.values()].map(entry => {
+      const imported = this.imports[entry.id]
+
+      return imported !== undefined && entry.mtimeMs <= imported.mtimeMs ? { ...entry, mtimeMs: imported.at } : entry
+    })
   }
 
   /** Rewrites usage-index.js from the folder's listing, so other sessions' writes are kept. */

@@ -6,6 +6,10 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- A chat opened again (`claude --resume`, `--continue`) gets its bars back above the prompt, drawn from the log, and its prompts carry on from the number they stopped at. The first request's cache miss is told from what the last request before had left cached.
+- A chat from before the mod was installed is rebuilt from Claude Code's transcript: at once when you open it again, and in the background at session start for every other past chat (in the reading the new-chat hint already does, once a transcript has been quiet for an hour), so the viewer shows the history from before the install. A rebuilt prompt holds each request's tokens, model, cache write split, speed and list-price cost, and its subagents'; it is marked `"source": "transcript"`, named under the bars, drawn fainter in the viewer, and lacks what only the mod sees as it happens (the check against Claude Code's cost count, tool result sizes, context snapshots). A prompt the log holds is never rebuilt, and neither is a turn the mod was running for and missed, whose cost the next row already shows as unattributed.
+- Log: a `start` row each time the mod starts over a session in a new process. The helpers' `digest` and `assistant` lines gain what rebuilding needs (thinking tokens, the cache write split, speed, inference geo, model, time).
+
 - `scripts/analyse-history.mjs` runs the checks behind the new-chat hint on your own history: cost by context size, and the slip signs by context size and prompt number. `doc/new-chat-advice.md` adds what a real history showed: a bigger context costs more because it is re-read on every request, not because a prompt does more work, and what the quality check cannot rule out.
 
 ## [0.4.0] - 2026-12-15

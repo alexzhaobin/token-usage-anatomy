@@ -10,8 +10,9 @@
 #       Prints one tab-separated line per assistant response in a Claude Code
 #       transcript, from <byte offset> on: sidechain (1/0), request id,
 #       input, cache creation, cache read, output, thinking tokens, 5-minute
-#       writes, 1-hour writes, speed, inference geo. A field the response
-#       lacks prints as "-". Nothing else from the transcript is printed.
+#       writes, 1-hour writes, speed, inference geo, the line's time, the
+#       model. A field the response lacks prints as "-". Nothing else from
+#       the transcript is printed.
 #
 #   io.sh titles <file>
 #       Prints the transcript's title lines (generated and /rename titles).
@@ -20,13 +21,15 @@
 #       Prints what the new-chat hint learns from a past transcript, one
 #       tab-separated line per event of the main conversation (subagents
 #       left out): A for a response (time, request id, input, cache
-#       creation, cache read, output), T for a Read, Edit, MultiEdit, Write
+#       creation, cache read, output, thinking tokens, 5-minute writes,
+#       1-hour writes, speed, inference geo, model, and 1 where the line
+#       holds a tool call, else 0), T for a Read, Edit, MultiEdit, Write
 #       or NotebookEdit call in it (tool, file path, offset, limit, pages),
 #       P for a turn's start (time, its origin: human for a prompt the person
 #       typed, else peer, task_notification and the like; the text, as the
 #       transcript escapes it, of a typed prompt only), I for an interrupt
 #       (time), C for a compaction (time).
-#       "-" for a missing field. hooks/profile.ts reads the same lines from
+#       "-" for a missing field. hooks/digest.ts prints the same lines for
 #       a transcript small enough to read whole.
 #
 #   io.sh append <file>
@@ -62,6 +65,15 @@ case "$command" in
         }
         return "-"
       }
+      # The time the line was written: its last "timestamp".
+      function stamp(s,    found) {
+        found = "-"
+        while (match(s, "\"timestamp\":\"[^\"]*\"")) {
+          found = substr(s, RSTART + 13, RLENGTH - 14)
+          s = substr(s, RSTART + RLENGTH)
+        }
+        return found
+      }
       index($0, "\"type\":\"assistant\"") > 0 && index($0, "\"requestId\":\"") > 0 {
         # The response usage is the last "usage" object on the line; its own
         # counts come before its "iterations", so the first match of each
@@ -75,12 +87,13 @@ case "$command" in
         if (at == 0) next
         usage = substr($0, at)
         side = index($0, "\"isSidechain\":true") > 0 ? "1" : "0"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", side, text(usage, "requestId"),
+        # The first "model" on the line is the model that answered.
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", side, text(usage, "requestId"),
           number(usage, "input_tokens"), number(usage, "cache_creation_input_tokens"),
           number(usage, "cache_read_input_tokens"), number(usage, "output_tokens"),
           number(usage, "thinking_tokens"), number(usage, "ephemeral_5m_input_tokens"),
           number(usage, "ephemeral_1h_input_tokens"), text(usage, "speed"),
-          text(usage, "inference_geo")
+          text(usage, "inference_geo"), stamp($0), text($0, "model")
       }
     '
     ;;
@@ -135,9 +148,12 @@ case "$command" in
         }
         if (at == 0) next
         usage = substr($0, at)
-        printf "A\t%s\t%s\t%s\t%s\t%s\t%s\n", stamp($0), quoted(usage, "requestId"), number(usage, "input_tokens"),
-          number(usage, "cache_creation_input_tokens"), number(usage, "cache_read_input_tokens"), number(usage, "output_tokens")
         t = index($0, "\"type\":\"tool_use\"")
+        # The first "model" on the line is the model that answered.
+        printf "A\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", stamp($0), quoted(usage, "requestId"), number(usage, "input_tokens"),
+          number(usage, "cache_creation_input_tokens"), number(usage, "cache_read_input_tokens"), number(usage, "output_tokens"),
+          number(usage, "thinking_tokens"), number(usage, "ephemeral_5m_input_tokens"), number(usage, "ephemeral_1h_input_tokens"),
+          quoted(usage, "speed"), quoted(usage, "inference_geo"), quoted($0, "model"), (t > 0 && t < at) ? "1" : "0"
         if (t > 0 && t < at) {
           tool = substr($0, t, at - t)
           name = quoted(tool, "name")

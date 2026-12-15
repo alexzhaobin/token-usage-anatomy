@@ -196,6 +196,28 @@ export function contextLine(context: NonNullable<CostRow['context']>, columns: n
   return head + (reason.find(text => head.length + text.length <= columns) ?? '')
 }
 
+/**
+ * `#1–#5 rebuilt from the transcript: sent before the mod was recording`,
+ * for the bars drawn from Claude Code's own record; shortened where it does
+ * not fit, and nothing when every bar was recorded.
+ */
+export function rebuiltLine(rows: readonly CostRow[], columns: number): string | undefined {
+  const rebuilt = rows.filter(row => row.isRebuilt === true)
+  const first = rebuilt[0]
+  const last = rebuilt.at(-1)
+
+  if (first === undefined || last === undefined) {
+    return undefined
+  }
+
+  const isRun = last.n - first.n + 1 === rebuilt.length
+  const which = rebuilt.length === 1 ? `#${first.n}` : isRun ? `#${first.n}–#${last.n}` : `${rebuilt.length} bars`
+  const head = `${which} rebuilt from the transcript`
+  const reason = [': sent before the mod was recording, so not checked against Claude Code’s own cost count', ': sent before the mod was recording', '']
+
+  return head + (reason.find(text => head.length + text.length <= columns) ?? '')
+}
+
 /** Under each bar: how many model requests made it. */
 export const requestLabel = (requests: number | undefined): string =>
   requests === undefined ? '' : `${requests} req`
@@ -391,6 +413,7 @@ export function drawBand(
   })
   const context = latestContext(view.rows)
   const contextText = context === undefined ? undefined : contextLine(context, view.columns)
+  const rebuiltText = rebuiltLine(shown, view.columns)
   const hasRequests = shown.some(row => row.requests !== undefined)
   const missed = shown.filter(row => (row.cacheLost ?? 0) > 0)
   const hasCacheRow = missed.length > 0 || shown.some(row => (row.cacheKept ?? 0) > 0)
@@ -406,6 +429,7 @@ export function drawBand(
     (hasRequests ? 1 : 0) +
     (hasCacheRow ? 1 : 0) +
     (hasOver ? 1 : 0) +
+    (rebuiltText === undefined ? 0 : rowsFor(rebuiltText.length, view.columns)) +
     (contextText === undefined ? 0 : rowsFor(contextText.length, view.columns)) +
     (adviceText === undefined ? 0 : rowsFor(adviceText.length + ADVICE_BUTTON, view.columns)) +
     (offerText === undefined ? 0 : rowsFor(offerText.length + OFFER_BUTTONS, view.columns)) +
@@ -523,6 +547,7 @@ export function drawBand(
             shown.map(row => padded(row.overUsd >= NOISE_USD ? `−${money(row.overUsd)}` : '')).join('')}
         </Text>
       ) : null}
+      {rebuiltText === undefined ? null : <Text dimColor>{rebuiltText}</Text>}
       {contextText === undefined ? null : <Text dimColor>{contextText}</Text>}
       {adviceText === undefined || view.advice === undefined ? null : (
         <Box flexDirection="row" flexWrap="wrap">

@@ -11,7 +11,8 @@
 #       One tab-separated line per assistant response in a Claude Code
 #       transcript, from <byte offset> on: sidechain (1/0), request id,
 #       input, cache creation, cache read, output, thinking tokens, 5-minute
-#       writes, 1-hour writes, speed, inference geo; "-" for a missing field.
+#       writes, 1-hour writes, speed, inference geo, the line's time, the
+#       model; "-" for a missing field.
 #
 #   io.ps1 titles <file>
 #       The transcript's title lines (generated and /rename titles).
@@ -94,7 +95,10 @@ switch ($Command) {
           (Get-Number $usage 'ephemeral_5m_input_tokens'),
           (Get-Number $usage 'ephemeral_1h_input_tokens'),
           (Get-Text $usage 'speed'),
-          (Get-Text $usage 'inference_geo')
+          (Get-Text $usage 'inference_geo'),
+          (Get-Stamp $line),
+          # The first "model" on the line is the model that answered.
+          (Get-Text $line 'model')
         )
         [void]$out.Append(($fields -join "`t")).Append("`n")
       }
@@ -137,6 +141,8 @@ switch ($Command) {
           $at = $line.LastIndexOf('"usage":{')
           if ($at -lt 0) { continue }
           $usage = $line.Substring($at)
+          $t = $line.IndexOf('"type":"tool_use"')
+          $hasTool = if ($t -ge 0 -and $t -lt $at) { '1' } else { '0' }
           $fields = @(
             'A',
             (Get-Stamp $line),
@@ -144,10 +150,17 @@ switch ($Command) {
             (Get-Number $usage 'input_tokens'),
             (Get-Number $usage 'cache_creation_input_tokens'),
             (Get-Number $usage 'cache_read_input_tokens'),
-            (Get-Number $usage 'output_tokens')
+            (Get-Number $usage 'output_tokens'),
+            (Get-Number $usage 'thinking_tokens'),
+            (Get-Number $usage 'ephemeral_5m_input_tokens'),
+            (Get-Number $usage 'ephemeral_1h_input_tokens'),
+            (Get-Quoted $usage 'speed'),
+            (Get-Quoted $usage 'inference_geo'),
+            # The first "model" on the line is the model that answered.
+            (Get-Quoted $line 'model'),
+            $hasTool
           )
           [void]$out.Append(($fields -join "`t")).Append("`n")
-          $t = $line.IndexOf('"type":"tool_use"')
           if ($t -ge 0 -and $t -lt $at) {
             $tool = $line.Substring($t, $at - $t)
             $name = Get-Quoted $tool 'name'

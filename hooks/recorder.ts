@@ -9,7 +9,8 @@ import type { ModelUsage, SessionCompactInput, TurnStepInput, TurnStepResult } f
 
 import { FS_READ_LIMIT, readDigest, readTitle, readTranscript, sizeOf, slashes } from './io'
 import type { Host } from './io'
-import { Logbook, segmentName } from './logbook'
+import { Logbook } from './logbook'
+import type { Imported } from './logbook'
 import type { Ports } from './ports'
 import { costParts, total } from './pricing'
 import { buildCompactRow, buildContextRow, buildHandoffRow, buildKeepWarmRow, buildPromptRow, buildRequestRows, labelOf, preloadedOf } from './rows'
@@ -20,6 +21,8 @@ import { adviceFor, adviceNotice, isFresh, isHandoffWorthIt } from './advice'
 import { tokensShort } from './format'
 import { HANDOFF_PROMPT, failureText, handoffPath, textTokens } from './handoff'
 import { summariseDigest } from './digest'
+import { START, agentsByPrompt, dropSuperseded, lastPromptAt, pastPrompts, rebuildMissing, restore, unrecorded } from './history'
+import type { PastAgent } from './history'
 import { HISTORY_FILE, historyText, isCorrection, isFromHandoff, learnProfile, parseHistory, parseLogRows, summariseRows } from './profile'
 import type { Profile, SessionSummary } from './profile'
 import { FIVE_MINUTES, KEEP_WARM_ON, MAX_ROWS, ONE_HOUR, initialCache } from './state'
@@ -77,6 +80,16 @@ const LEARNING_KEY = 'learningSince'
 /** Another session's reading is taken as still running for this long. */
 const LEARNING_CLAIM_MS = 30 * 60_000
 
+/**
+ * Another session's transcript is left alone until it has been quiet this
+ * long: until then the session may be running, and records itself.
+ */
+const SETTLED_MS = 60 * 60_000
+/** The plugin store's key for the sessions rebuilt from their transcripts (see Imported). */
+const IMPORTED_KEY = 'imported'
+/** Rebuilt rows are written this many at a time, so no log segment outgrows its limit. */
+const IMPORT_BATCH = 40
+
 /** How many saved handoffs a first prompt is compared with, newest first. */
 const HANDOFFS_COMPARED = 30
 
@@ -110,6 +123,22 @@ function tokensOf(usage: ModelUsage | null | undefined): Step['tokens'] {
   }
 }
 
+function importsOf(value: unknown): Record<string, Imported> {
+  const out: Record<string, Imported> = {}
+
+  if (typeof value === 'object' && value !== null) {
+    for (const [key, item] of Object.entries(value)) {
+      const { at, mtimeMs } = (typeof item === 'object' && item !== null ? item : {}) as { at?: unknown; mtimeMs?: unknown }
+
+      if (typeof at === 'number' && typeof mtimeMs === 'number') {
+        out[key] = { at, mtimeMs }
+      }
+    }
+  }
+
+  return out
+}
+
 function stringRecord(value: unknown): Record<string, string> {
   const out: Record<string, string> = {}
 
@@ -139,6 +168,8 @@ export class Recorder {
   /** When the main loop's last request was sent: the cache's lifetime runs from then. */
   private lastRequestAt: number | undefined
   private hasCompacted = false
+  /** The session's past is being read: a prompt that ends meanwhile is numbered after it. */
+  private isRestoring = false
   private isWarming = false
   private hasHinted = false
   private hasSuggested = false
@@ -187,11 +218,14 @@ export class Recorder {
 
   /**
    * Session start (and every hot reload): take the ports, install the log
-   * folder's files, note the cost so far, snapshot the context.
+   * folder's files, note the cost so far, bring back the session's past,
+   * snapshot the context.
    */
   async start(ports: Ports, host: Host, isInteractive: boolean): Promise<void> {
     const logbook = new Logbook(ports, host, logFolder(this.config, host))
     this.context = { ports, host, logbook }
+    // What the transcript holds from before now is the session's past.
+    const startedAt = await ports.now()
 
     if (this.pendingTranscript !== undefined) {
       const path = this.pendingTranscript
@@ -200,6 +234,7 @@ export class Recorder {
     }
 
     logbook.setTitles(stringRecord(await ports.store.get('titles')))
+    logbook.setImports(importsOf(await ports.store.get(IMPORTED_KEY)))
 
     void logbook.enqueue('refresh the log folder', async () => {
       await logbook.refresh()
@@ -221,9 +256,145 @@ export class Recorder {
       }
     }
 
-    if (isInteractive && (await ports.state.promptNo.get()) === 0) {
+    // A new process, not a hot reload: nothing recorded and no request seen
+    // yet. A chat opened again gets its bars back, and the prompts the log
+    // lacks are rebuilt from the transcript.
+    const isNew =
+      (await ports.state.promptNo.get()) === 0 &&
+      (await ports.state.rows.get()).length === 0 &&
+      (await ports.state.cache.get()).cachedTokens === undefined
+
+    if (isNew) {
+      this.isRestoring = true
+      void logbook.enqueue('bring back the session\'s past', async () => {
+        try {
+          await this.restore(startedAt)
+        } finally {
+          this.isRestoring = false
+        }
+
+        // Where this run begins: a prompt the mod misses from here on is
+        // counted by the next row's check, not rebuilt (see history.ts).
+        await logbook.append(await ports.session.id(), [{ kind: START, at: iso(startedAt) }])
+
+        if (isInteractive) {
+          await this.snapshot(await ports.state.promptNo.get())
+        }
+      })
+    } else if (isInteractive && (await ports.state.promptNo.get()) === 0) {
       void logbook.enqueue('snapshot the context', () => this.snapshot(0))
     }
+  }
+
+  /** A session's rows as its log holds them, oldest segment first. */
+  private async loggedRows(sessionId: string): Promise<Row[]> {
+    if (this.context === undefined) {
+      return []
+    }
+
+    return (await this.context.logbook.readSegments(sessionId)).flatMap(parseLogRows)
+  }
+
+  /** A session's subagents' requests, from the transcripts kept beside its own. */
+  private async pastAgents(transcript: string): Promise<PastAgent[]> {
+    if (this.context === undefined) {
+      return []
+    }
+
+    const { ports, host } = this.context
+    const folder = `${slashes(transcript).replace(/\.jsonl$/, '')}/subagents`
+    const agents: PastAgent[] = []
+
+    for (const file of await ports.fs.list(folder).catch(() => [])) {
+      const id = /^agent-(.+)\.jsonl$/.exec(file.name)?.[1]
+
+      if (file.kind !== 'file' || id === undefined) {
+        continue
+      }
+
+      const path = `${folder}/${file.name}`
+      const read = await readTranscript(ports, host, path, 0)
+
+      if (read === undefined || read.entries.length === 0) {
+        continue
+      }
+
+      let meta: Record<string, unknown> = {}
+
+      try {
+        meta = JSON.parse(await ports.fs.readText(path.replace(/\.jsonl$/, '.meta.json'))) as Record<string, unknown>
+      } catch {
+        // No meta file: the agent is listed without a type.
+      }
+
+      agents.push({
+        id,
+        entries: read.entries,
+        ...(typeof meta.agentType === 'string' ? { type: meta.agentType } : {}),
+        ...(typeof meta.description === 'string' ? { description: meta.description } : {}),
+      })
+    }
+
+    return agents
+  }
+
+  /**
+   * Rebuilds the prompts a session's log lacks from its transcript's digest
+   * and writes them to the log, marked as rebuilt. Answers every row the
+   * session then has, and how many were added. Call inside `enqueue`.
+   */
+  private async fillIn(sessionId: string, transcript: string, digest: string, before?: number): Promise<{ rows: Row[]; added: number }> {
+    const logged = await this.loggedRows(sessionId)
+
+    if (this.context === undefined) {
+      return { rows: logged, added: 0 }
+    }
+
+    const prompts = pastPrompts(digest, before)
+
+    if (unrecorded(prompts, logged).length === 0) {
+      return { rows: logged, added: 0 }
+    }
+
+    const agents = agentsByPrompt(prompts, await this.pastAgents(transcript), before)
+    const added = rebuildMissing(prompts, logged, this.config.includePromptText, agents)
+
+    for (let i = 0; i < added.length; i += IMPORT_BATCH) {
+      await this.context.logbook.append(sessionId, added.slice(i, i + IMPORT_BATCH))
+    }
+
+    return { rows: [...logged, ...added], added: added.length }
+  }
+
+  /**
+   * A chat opened again in a new process: its bars from the log, the
+   * prompts the log lacks rebuilt from the transcript first, and the
+   * numbering carried on. `before` is when this process started: what the
+   * transcript holds from then on is recorded as it happens.
+   */
+  private async restore(before: number): Promise<void> {
+    if (this.context === undefined) {
+      return
+    }
+
+    const { ports, host } = this.context
+    const sessionId = await ports.session.id()
+    const transcript = await ports.state.transcriptPath.get()
+    const size = transcript === null ? undefined : await sizeOf(ports, transcript)
+    const digest = transcript === null || size === undefined ? undefined : await readDigest(ports, host, transcript, size)
+    const rows = transcript === null || digest === undefined ? await this.loggedRows(sessionId) : (await this.fillIn(sessionId, transcript, digest, before)).rows
+    const restored = restore(rows, (await ports.session.usage()).context.window)
+
+    if (restored.bars.length === 0) {
+      return
+    }
+
+    await ports.state.rows.set(() => restored.bars.slice(-MAX_ROWS))
+    await ports.state.promptNo.set(() => restored.bars.length)
+    // The next request's cache miss is told from what the last one left.
+    // The countdown stays off: how long ago the cache was last read, and
+    // how many keep-warm requests were spent on it, is not known here.
+    await ports.state.cache.set(cache => (cache.cachedTokens === undefined && restored.cachedTokens !== undefined ? { ...cache, cachedTokens: restored.cachedTokens } : cache))
   }
 
   /** The transcript's path, from a settings-hook event; kept until start if it comes first. */
@@ -530,6 +701,11 @@ export class Recorder {
    * One session at a time does the reading; another started meanwhile
    * learns from what is saved. This session is left out: its own rows
    * speak for it.
+   *
+   * The same reading rebuilds the prompts a past session's log lacks (a
+   * chat from before the mod was installed has none), so the viewer shows
+   * it; once a transcript has been quiet for an hour, and once for each
+   * state of the file.
    */
   private async learn(): Promise<void> {
     if (this.context === undefined) {
@@ -555,6 +731,7 @@ export class Recorder {
       const sessions: Record<string, SessionSummary> = {}
       const handoffs = await this.savedHandoffs()
       let isChanged = false
+      let imported = 0
 
       for (const transcript of await this.transcripts()) {
         const known = saved[transcript.id]
@@ -563,7 +740,14 @@ export class Recorder {
           continue
         }
 
-        if (known?.source === 'transcript' && known.size === transcript.size && known.mtimeMs === transcript.mtimeMs) {
+        const isSettled = now - transcript.mtimeMs >= SETTLED_MS
+
+        if (
+          known?.source === 'transcript' &&
+          known.size === transcript.size &&
+          known.mtimeMs === transcript.mtimeMs &&
+          (known.imported === true || !isSettled)
+        ) {
           sessions[transcript.id] = known
           continue
         }
@@ -578,7 +762,16 @@ export class Recorder {
           continue
         }
 
-        sessions[transcript.id] = { ...summariseDigest(digest, transcript.mtimeMs, handoffs), source: 'transcript', size: transcript.size }
+        if (isSettled) {
+          imported += await this.importPast(transcript.id, transcript.path, digest)
+        }
+
+        sessions[transcript.id] = {
+          ...summariseDigest(digest, transcript.mtimeMs, handoffs),
+          source: 'transcript',
+          size: transcript.size,
+          ...(isSettled ? { imported: true } : {}),
+        }
         isChanged = true
 
         // A long first run keeps what it has done so far.
@@ -599,14 +792,13 @@ export class Recorder {
           continue
         }
 
-        const texts: string[] = []
-
-        for (let segment = 1; segment <= entry.segments; segment += 1) {
-          texts.push(await ports.fs.readText(`${logbook.dir}/${segmentName(entry.id, segment, 'jsonl')}`).catch(() => ''))
-        }
-
-        sessions[entry.id] = summariseRows(texts.flatMap(parseLogRows), entry.mtimeMs)
+        sessions[entry.id] = summariseRows(dropSuperseded(await this.loggedRows(entry.id)), entry.mtimeMs)
         isChanged = true
+      }
+
+      // The sessions just rebuilt get their titles, read from their transcripts.
+      if (imported > 0) {
+        void logbook.enqueue('title the rebuilt sessions', () => this.backfillTitles())
       }
 
       if (isChanged || Object.keys(saved).length !== Object.keys(sessions).length) {
@@ -617,6 +809,37 @@ export class Recorder {
     } finally {
       await ports.store.set(LEARNING_KEY, 0)
     }
+  }
+
+  /**
+   * Rebuilds a past session's missing prompts on the log's queue, and
+   * lists the session by when it last ran. Answers how many rows it added.
+   */
+  private async importPast(sessionId: string, transcript: string, digest: string): Promise<number> {
+    if (this.context === undefined) {
+      return 0
+    }
+
+    const { ports, logbook } = this.context
+    let added = 0
+
+    await logbook.enqueue(`rebuild ${sessionId} from its transcript`, async () => {
+      const filled = await this.fillIn(sessionId, transcript, digest)
+      const at = lastPromptAt(filled.rows)
+      const mtimeMs = await logbook.modifiedAt(sessionId)
+      added = filled.added
+
+      if (added === 0 || at === undefined || mtimeMs === undefined) {
+        return
+      }
+
+      const imports = { ...importsOf(await ports.store.get(IMPORTED_KEY)), [sessionId]: { at, mtimeMs } }
+      await ports.store.set(IMPORTED_KEY, imports)
+      logbook.setImports(imports)
+      await logbook.writeIndex()
+    })
+
+    return added
   }
 
   async compacted(
@@ -664,13 +887,33 @@ export class Recorder {
       return
     }
 
-    const { ports, logbook } = this.context
+    const { logbook } = this.context
+    const done: Turn = turn ?? { turnId: e.turnId, text: '', startedAt: 0, steps: [], tools: {}, repeatReads: 0 }
+
+    // The session's past is still being read: the prompt takes its number
+    // once that is known, on the same queue, so it comes after them.
+    if (this.isRestoring) {
+      void logbook.enqueue('write a prompt', async () => this.finish(done, e, await this.nextPromptNo()))
+
+      return
+    }
+
+    const promptNo = await this.nextPromptNo()
+    void logbook.enqueue(`write prompt ${promptNo}`, () => this.finish(done, e, promptNo))
+  }
+
+  /** Takes the next prompt number. */
+  private async nextPromptNo(): Promise<number> {
+    if (this.context === undefined) {
+      return 1
+    }
+
+    const { ports } = this.context
     const rows = await ports.state.rows.get()
     const promptNo = Math.max(await ports.state.promptNo.get(), rows.at(-1)?.n ?? 0) + 1
     await ports.state.promptNo.set(() => promptNo)
 
-    const done: Turn = turn ?? { turnId: e.turnId, text: '', startedAt: 0, steps: [], tools: {}, repeatReads: 0 }
-    void logbook.enqueue(`write prompt ${promptNo}`, () => this.finish(done, e, promptNo))
+    return promptNo
   }
 
   private async readMainEntries(turn: Turn): Promise<TranscriptEntry[] | undefined> {

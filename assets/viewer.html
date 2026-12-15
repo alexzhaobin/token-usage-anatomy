@@ -438,6 +438,8 @@
         handoffs: [],
         newerRows: 0,
         badLines: 0,
+        // False while rows have come in since the prompts were last put in order.
+        isSettled: true,
       }
       state.sessions.set(id, session)
     }
@@ -449,6 +451,7 @@
   /** Reads one batch of log text into its session. */
   function ingest(id, text) {
     const session = sessionFor(String(id))
+    session.isSettled = false
     for (const line of String(text).split('\n')) {
       if (line.trim() === '') continue
       let row
@@ -537,7 +540,46 @@
       usOnlyRequests: num(r.usOnlyRequests),
       pricesAsOf: typeof r.pricesAsOf === 'string' ? r.pricesAsOf : undefined,
       detail: requestDetailOf(r),
+      // Rebuilt from Claude Code's transcript: the prompt was sent before the mod was recording.
+      isRebuilt: r.source === 'transcript',
     }
+  }
+
+  /** The requests a prompt lists, each as its four token counts: the same request has the same counts. */
+  function requestKeys(p) {
+    return p.detail
+      .map(d => [num(d.inputTokens), num(d.cacheCreationTokens), num(d.cacheReadTokens), num(d.outputTokens)])
+      .filter(counts => counts.some(count => count > 0))
+      .map(counts => counts.join('/'))
+  }
+
+  /**
+   * Puts a session's prompts in the order they were sent and numbers them
+   * from 1. The numbers in the log cannot be used as they are: a session
+   * resumed under an earlier version of the mod numbered its prompts from 1
+   * again, and prompts rebuilt from the transcript are written after the
+   * ones the mod recorded. A rebuilt prompt gives way to a recorded one
+   * that lists one of its requests, so no prompt is counted twice. Each
+   * context snapshot then follows the last prompt written before it.
+   */
+  function settle(session) {
+    if (session.isSettled) return
+    session.isSettled = true
+    const seen = new Set(session.prompts.filter(p => !p.isRebuilt).flatMap(requestKeys))
+    const kept = session.prompts.filter(p => {
+      if (!p.isRebuilt) return true
+      const keys = requestKeys(p)
+      if (keys.some(key => seen.has(key))) return false
+      keys.forEach(key => seen.add(key))
+      return true
+    })
+    const time = item => num(item.at.getTime())
+    kept.sort((a, b) => time(a) - time(b))
+    kept.forEach((p, i) => {
+      p.n = i + 1
+    })
+    session.prompts = kept
+    for (const c of session.contexts) c.n = kept.filter(p => time(p) <= time(c)).length
   }
 
   /** The compact per-request arrays, back into objects, numbered within the prompt. */
@@ -701,6 +743,7 @@
     const isAll = state.current === 'all'
     const sessions = isAll ? sessionsNewestFirst().reverse() : [state.sessions.get(state.current)].filter(Boolean)
     const byTime = (a, b) => num(a.at.getTime()) - num(b.at.getTime())
+    for (const session of sessions) settle(session)
     const prompts = sessions.flatMap(s => s.prompts).sort((a, b) => (isAll ? byTime(a, b) : a.n - b.n || byTime(a, b)))
     const contexts = sessions.flatMap(s => s.contexts).sort(byTime)
     const compacts = sessions.flatMap(s => s.compacts).sort(byTime)
@@ -1346,7 +1389,8 @@
         if (value <= 0) continue
         const h2 = (value / max) * plot
         y -= h2
-        columns.append(svg('rect', { x: xOf(i) - barWidth / 2, y, width: barWidth, height: Math.max(0.5, h2), fill: opts.colorOf ? opts.colorOf(key, bar) : color(key) }))
+        // A faint column: rebuilt from the transcript, not recorded as it happened.
+        columns.append(svg('rect', { x: xOf(i) - barWidth / 2, y, width: barWidth, height: Math.max(0.5, h2), fill: opts.colorOf ? opts.colorOf(key, bar) : color(key), ...(bar.faint ? { opacity: 0.55 } : {}) }))
       }
       if (bar.miss) columns.append(svg('text', { class: 'miss', x: xOf(i), y: PAD.top + plot + 14, 'text-anchor': 'middle', text: '✗' }))
       // Every few columns, and the last where it has room beside the one before.
@@ -1411,6 +1455,7 @@
     if (p.miss) rows.push(['Cache missed', missText(p)])
     if (p.contextAfter !== undefined || p.contextEnd) rows.push(['Context after', fmtTokens(p.contextAfter !== undefined ? p.contextAfter : p.contextEnd) + (p.contextWindow ? ` (${fmtPct(p.contextAfter !== undefined ? p.contextAfter : p.contextEnd, p.contextWindow)})` : '')])
     rows.push(['Time', fmtTime(p.at)])
+    if (p.isRebuilt) rows.push(['Source', 'rebuilt from the transcript'])
     return rows
   }
 
@@ -1429,6 +1474,7 @@
             name: barName(view, p),
             values: valuesOf(p),
             miss: Boolean(p.miss),
+            faint: p.isRebuilt,
             head: `Prompt ${barName(view, p)}${p.label ? ' · ' + p.label : ''}: ${amount(barTotal(p))}`,
             rows: () => promptRows(p, valuesOf(p)),
           })),
@@ -1762,6 +1808,9 @@
   function promptTableCard(view) {
     return lazyTable('table-prompts', 'Every prompt', () => {
       const head = [...(view.isAll ? ['Session'] : []), '#', 'Time', 'Prompt', 'Model', 'Effort', 'Reqs', 'Idle before (s)', 'Input', 'Cache read', 'Cache write', 'Output', 'Thinking', 'Context end', 'Context peak', 'Tool result tok (est.)', '$ input', '$ cache read', '$ cache write', '$ thinking', '$ answer', '$ subagents (est.)', '$ unattributed', '$ total', 'Cache hit']
+      // Where some prompts were rebuilt from the transcript, the table says which.
+      const hasRebuilt = view.prompts.some(p => p.isRebuilt)
+      if (hasRebuilt) head.push('Source')
       const rows = view.prompts.map(p => {
         const usd = p.values.usd
         const input = p.tokens.input + p.tokens.cacheRead + p.tokens.cacheWrite
@@ -1791,9 +1840,10 @@
           fmtUsdExact(usd.unattributed),
           fmtUsdExact(allUsd(p)),
           fmtPct(p.tokens.cacheRead, input),
+          ...(hasRebuilt ? [p.isRebuilt ? 'transcript' : 'recorded'] : []),
         ]
       })
-      return dataTable(head, rows, view.isAll ? [0, 3] : [2])
+      return dataTable(head, rows, [...(view.isAll ? [0, 3] : [2]), ...(hasRebuilt ? [head.length - 1] : [])])
     })
   }
 
@@ -1860,6 +1910,9 @@
       if (usOnly > 0 && prices && prices.usOnlyMultiplier) text += ` US-only inference costs ${prices.usOnlyMultiplier}× every rate.`
       notes.push(text)
     }
+
+    const rebuilt = prompts.filter(p => p.isRebuilt).length
+    if (rebuilt > 0) notes.push(`${plural(rebuilt, 'prompt')} ${rebuilt === 1 ? 'was' : 'were'} rebuilt from Claude Code’s transcript, drawn fainter in the first chart: ${rebuilt === 1 ? 'it was' : 'they were'} sent before the mod was recording. ${rebuilt === 1 ? 'Its' : 'Their'} tokens, cache writes and list-price cost are each request’s as the transcript holds it. Left out, because only the mod sees them as they happen: the check against Claude Code’s own cost count (so nothing is unattributed), tool result sizes, snapshots of the context window and its size, and thinking where the API did not report it.`)
 
     if (prompts.some(p => p.agents)) notes.push('Subagent figures come from their own transcripts and are estimates where a subagent was still running when its prompt ended.')
     if (prompts.some(p => p.toolResultTokens > 0)) notes.push('Tool result tokens are estimated from result sizes at four characters a token.')

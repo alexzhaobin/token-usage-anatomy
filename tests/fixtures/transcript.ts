@@ -23,9 +23,9 @@ export const TRANSCRIPT = TRANSCRIPT_LINES.join('\n') + '\n'
 
 /** What scripts/io.sh and io.ps1 print for the fixture (checked by scripts/check-reader.mjs). */
 export const REDUCED = [
-  '0\treq_A\t10\t2000\t5000\t300\t120\t0\t2000\tstandard\tglobal',
-  '0\treq_A\t10\t2000\t5000\t300\t120\t0\t2000\tstandard\tglobal',
-  '0\treq_B\t4\t300\t7000\t50\t-\t300\t0\tfast\tus',
-  '1\treq_C\t7\t0\t900\t20\t-\t0\t0\tstandard\tglobal',
-  '0\treq_D\t3\t0\t8000\t40\t0\t0\t0\tstandard\tglobal',
+  '0\treq_A\t10\t2000\t5000\t300\t120\t0\t2000\tstandard\tglobal\t2026-11-05T10:00:00.000Z\tclaude-opus-5-5',
+  '0\treq_A\t10\t2000\t5000\t300\t120\t0\t2000\tstandard\tglobal\t2026-11-05T10:00:00.000Z\tclaude-opus-5-5',
+  '0\treq_B\t4\t300\t7000\t50\t-\t300\t0\tfast\tus\t2026-11-05T10:00:00.000Z\tclaude-opus-5-5',
+  '1\treq_C\t7\t0\t900\t20\t-\t0\t0\tstandard\tglobal\t2026-11-05T10:00:00.000Z\tclaude-opus-5-5',
+  '0\treq_D\t3\t0\t8000\t40\t0\t0\t0\tstandard\tglobal\t2026-11-05T10:00:00.000Z\tclaude-opus-5-5',
 ].join('\n')
