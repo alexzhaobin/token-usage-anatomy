@@ -177,7 +177,7 @@ describe('adviceFor', () => {
 
   test('prompts that do not say how many requests they took are left out of the mean', () => {
     expect(requestsPerPrompt([row(1, undefined), row(2, 4)])).toBe(4)
-    expect(requestsPerPrompt([])).toBe(1)
+    expect(requestsPerPrompt([])).toBe(4)
   })
 })
 

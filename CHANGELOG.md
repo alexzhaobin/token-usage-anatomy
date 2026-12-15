@@ -6,11 +6,15 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ### Added
 
-- The new-chat hint learns from your own sessions: at session start the mod sums up each past session's log once in the new `history.json` and uses, where enough history stands behind each: what a new chat reads back in its first prompt, the requests a prompt takes (until this session has three prompts), the chance the cache lapses between prompts, the prompts a session like this one has left, the context's growth per prompt, and the context size where your answers start to slip, in place of 150k.
+- The new-chat hint learns from your own sessions: at session start the mod sums up each past session's log once in the new `history.json` and uses, where enough history stands behind each: what a new chat reads back in its first prompt, the requests a prompt takes (until this session has three prompts), the chance the cache lapses between prompts, the prompts a session like this one still has to come, the context's growth per prompt, and the context size where your answers start to slip, in place of 150k.
 - The learning reads Claude Code's own transcripts, so a new install learns from the history already on the computer, the slip signs included; the mod's own log is read only for a session whose transcript is gone. The first run reads them all in the background, newest first, saving as it goes, one session at a time; later runs read only new or changed sessions. Turns you did not type (messages from other sessions, background tasks' notices) count as prompts, as in the chart, but their text is not read. The helpers `io.sh` and `io.ps1` gain a `digest` command for transcripts over 4 MiB.
 - Log: prompt rows gain `repeatReads` (reads of a file already read and not changed since), `isCorrection` (the prompt corrects the last answer; the verdict only, never the text) and `fromHandoff` (the first prompt pasted in a saved handoff).
 - The quality hint also comes a prompt before the slip point, at the context's usual growth, so the handoff is written while the answers are still good.
 - The new-chat hint speaks up for a long context too: from 150k tokens, when a new chat would start at least 30k smaller, the chart says answers may lose track of earlier details, whatever the cost works out to. Where a new chat is also cheaper, the cost hint says both, if it fits. Where no chart is drawn, it is the once-a-session notice. The automatic handoff is still decided by cost alone.
+
+### Changed
+
+- Before a session or its history says how many requests a prompt takes, the new-chat hint assumes 4, not 1.
 
 ## [0.3.0] - 2026-11-27
 

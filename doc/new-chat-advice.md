@@ -40,7 +40,7 @@ The **payback** is the number of prompts until a new chat has cost less in total
 
 - the payback comes within 2 prompts;
 - the new chat starts at least 30k tokens smaller, which leaves room for what 600 words of handoff cannot carry;
-- the payback comes before the prompts a session like this one usually has left.
+- the payback comes within the prompts a session like this one usually still has to come.
 
 **Growth is left out of the cost.** The context grows with each prompt, but both chats grow by the same work, so growth cancels out of the comparison. It is used for answer quality instead (below).
 
@@ -116,7 +116,7 @@ Checked against the mod's own logs for sessions that have both, the digest gives
 | Requests per prompt | The mean over past prompts. This session's own mean takes over once it has 3 prompts | 20 prompts | How many reads each prompt costs |
 | Rebuild | The median growth of a new chat's context in its first prompt, minus one prompt's usual growth. Taken from chats started with a handoff once there are 5 of them, else from every new chat | 5 sessions | Where a new chat starts |
 | Lapse chance | The share of past gaps between prompts longer than the cache lives: its lifetime × (1 + keep-warm renewals) | 20 gaps | The cost of later prompts |
-| Prompts left | The median of how many more prompts past sessions that reached this prompt went on for | 5 longer sessions | Cutting off a payback that comes too late |
+| Prompts to come | The median of how many more prompts past sessions that reached this prompt went on for | 5 longer sessions | Cutting off a payback that comes too late |
 | Growth per prompt | The median growth from one prompt to the next, with compactions left out. This session's own takes over once it has 3 prompts | 20 prompts | The "a prompt early" quality hint |
 | Slip point | See above | 120 prompts with signs counted | The quality hint |
 
@@ -143,6 +143,7 @@ A chat counts as **started from a handoff** (`fromHandoff` on its first prompt r
 | New chat smaller by at least | 30k tokens | `MIN_SAVED_TOKENS` |
 | Slip point before history shows one | 150k tokens | `LONG_CONTEXT_TOKENS` |
 | Session's own prompts before its figures replace history's | 3 | `OWN_PROMPTS` |
+| Requests per prompt before this session or history says | 4 | `REQUESTS_PER_PROMPT` |
 | Handoff size before one is written | 1k tokens | `HANDOFF_TOKENS` |
 | Slip bands | 25k tokens, from 50k | `SLIP_STEP`, `MIN_SLIP_TOKENS` |
 

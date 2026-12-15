@@ -41,6 +41,8 @@ export const MIN_SAVED_TOKENS = 30_000
 export const LONG_CONTEXT_TOKENS = 150_000
 /** Prompts of this session needed before its own requests or growth are used over the history's. */
 export const OWN_PROMPTS = 3
+/** Requests per prompt before this session or its history says: low, to stay cautious. */
+export const REQUESTS_PER_PROMPT = 4
 
 const PER_TOKEN = 1 / 1_000_000
 
@@ -161,14 +163,14 @@ export function advise(input: AdviceInput): Advice | undefined {
   }
 }
 
-/** The mean number of requests the last prompts took; 1 when none says. */
+/** The mean number of requests the last prompts took; REQUESTS_PER_PROMPT when none says. */
 export function requestsPerPrompt(rows: readonly CostRow[]): number {
   const counts = rows
     .slice(-10)
     .map(row => row.requests)
     .filter((count): count is number => count !== undefined && count > 0)
 
-  return counts.length === 0 ? 1 : counts.reduce((sum, count) => sum + count, 0) / counts.length
+  return counts.length === 0 ? REQUESTS_PER_PROMPT : counts.reduce((sum, count) => sum + count, 0) / counts.length
 }
 
 /** This session's growth from prompt to prompt, compactions left out. */
