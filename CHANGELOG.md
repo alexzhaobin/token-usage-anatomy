@@ -4,6 +4,8 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
 ### Added
 
 - The new-chat hint learns from your own sessions: at session start the mod sums up each past session's log once in the new `history.json` and uses, where enough history stands behind each: what a new chat reads back in its first prompt, the requests a prompt takes (until this session has three prompts), the chance the cache lapses between prompts, the prompts a session like this one still has to come, and the context's growth per prompt.
@@ -69,7 +71,8 @@ The first release.
 - macOS, Linux and Windows support: transcripts past 4 MiB and log appends go through `scripts/io.sh` or `scripts/io.ps1`.
 - CI on Ubuntu, macOS and Windows: strict validation, unit tests, the plugin directory's file rules, both transcript readers, and the viewer in headless Chrome.
 
-[Unreleased]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.3.0...HEAD
+[Unreleased]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.4.0...HEAD
+[0.4.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.3.0...token-usage-anatomy--v0.4.0
 [0.3.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.2.0...token-usage-anatomy--v0.3.0
 [0.2.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.1.0...token-usage-anatomy--v0.2.0
 [0.1.0]: https://github.com/alexzhaobin/token-usage-anatomy/releases/tag/token-usage-anatomy--v0.1.0
