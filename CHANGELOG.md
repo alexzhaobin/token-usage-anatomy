@@ -4,6 +4,8 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
 ### Changed
 
 - The chart's hint and offer buttons carry a number and are drawn `1: Write handoff`, `2: Turn on`, `3: No thanks`: typing the number into an empty prompt box presses the button, so they can be answered in a terminal that reports no clicks. A click still works. The numbers count on in the order the buttons are drawn, so no two share one. While one shows, that digit typed first into an empty prompt box answers the button and is not typed.
@@ -85,7 +87,8 @@ The first release.
 - macOS, Linux and Windows support: transcripts past 4 MiB and log appends go through `scripts/io.sh` or `scripts/io.ps1`.
 - CI on Ubuntu, macOS and Windows: strict validation, unit tests, the plugin directory's file rules, both transcript readers, and the viewer in headless Chrome.
 
-[Unreleased]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.5.0...HEAD
+[Unreleased]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.6.0...HEAD
+[0.6.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.5.0...token-usage-anatomy--v0.6.0
 [0.5.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.4.0...token-usage-anatomy--v0.5.0
 [0.4.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.3.0...token-usage-anatomy--v0.4.0
 [0.3.0]: https://github.com/alexzhaobin/token-usage-anatomy/compare/token-usage-anatomy--v0.2.0...token-usage-anatomy--v0.3.0
