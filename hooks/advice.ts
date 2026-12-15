@@ -15,17 +15,18 @@
 // when the saving is clear: a payback within two prompts and a context at
 // least 30k tokens smaller.
 //
-// Cost is not all of it: in a long context the model loses track of what
-// sits in the middle. That has no price to work out, so from the size where
-// the person's answers start to slip (150k until their history shows it),
-// and a prompt before it at their usual growth, the hint speaks up whatever
-// the cost says.
+// Cost is not all of it: a long context can lose track of what sits in the
+// middle. That has no price to work out, so past a fixed size (400k, or
+// three quarters of a smaller window), and a prompt before it at the usual
+// growth, the hint speaks up whatever the cost says. The size is not learned:
+// the slip signs the logs carry rose with a session's length on real
+// histories, not with its context (doc/new-chat-advice.md).
 
 import { tokensShort } from './format'
 import { priceFor, ratesFor } from './pricing'
 import type { Rates } from './prices'
 import { growths, lapseChance, median, promptsLeft } from './profile'
-import type { Profile, Slip } from './profile'
+import type { Profile } from './profile'
 import { FIVE_MINUTES } from './state'
 import type { CacheClock, CostRow, Handoff, Preloaded } from '../types'
 
@@ -37,8 +38,16 @@ export const HANDOFF_OUTPUT_TOKENS = 2_000
 export const SUGGEST_WITHIN = 2
 /** ...and starts at least this many tokens smaller. */
 export const MIN_SAVED_TOKENS = 30_000
-/** Past this, the hint speaks up for the answers' sake, whatever the cost, until the person's history shows where. */
-export const LONG_CONTEXT_TOKENS = 150_000
+/** Past this, the hint speaks up for the answers' sake, whatever the cost... */
+export const LONG_CONTEXT_TOKENS = 400_000
+/** ...or past this share of a smaller window. */
+export const LONG_CONTEXT_SHARE = 0.75
+/** The window assumed when none is known: the smallest. */
+const SMALLEST_WINDOW = 200_000
+
+/** Where a context counts as long: 400k in a 1M window, 150k in a 200k one. */
+export const longContextTokens = (windowTokens?: number): number =>
+  Math.min(LONG_CONTEXT_TOKENS, Math.round(LONG_CONTEXT_SHARE * (windowTokens ?? SMALLEST_WINDOW)))
 /** Prompts of this session needed before its own requests or growth are used over the history's. */
 export const OWN_PROMPTS = 3
 /** Requests per prompt before this session or its history says: low, to stay cautious. */
@@ -67,8 +76,8 @@ export type AdviceInput = {
   lapseChance?: number
   /** The prompts a session like this one has left, learned; no limit when not known. */
   promptsLeft?: number
-  /** Where the answers slip, learned; LONG_CONTEXT_TOKENS when not known. */
-  slip?: Slip
+  /** The context window, for where a context counts as long; the smallest when not known. */
+  windowTokens?: number
   /** The context's usual growth per prompt; none when not known. */
   growthPerPrompt?: number
 }
@@ -86,14 +95,12 @@ export type Advice = {
   newUsd: number
   /** Clearly cheaper: a payback within SUGGEST_WITHIN prompts and MIN_SAVED_TOKENS smaller. */
   isCheaper: boolean
-  /** Past where the answers slip, and MIN_SAVED_TOKENS smaller. */
+  /** Past where a context counts as long, and MIN_SAVED_TOKENS smaller. */
   isLong: boolean
   /** Not there yet, but one prompt's usual growth away. */
   isNearing: boolean
-  /** Where the answers slip, if anywhere. */
-  slipTokens?: number
-  /** That figure comes from the person's own sessions. */
-  isSlipLearned: boolean
+  /** Where a context counts as long. */
+  longTokens: number
   /** Clear enough to say so: cheaper, long or nearing it. */
   isSuggested: boolean
 }
@@ -141,10 +148,10 @@ export function advise(input: AdviceInput): Advice | undefined {
   const isSmaller = context - fresh >= MIN_SAVED_TOKENS
   const isCheaper =
     paybackPrompts <= SUGGEST_WITHIN && isSmaller && (input.promptsLeft === undefined || paybackPrompts <= input.promptsLeft)
-  const slipTokens = input.slip === undefined ? LONG_CONTEXT_TOKENS : input.slip === 'none' ? undefined : input.slip.tokens
-  const isLong = slipTokens !== undefined && context >= slipTokens && isSmaller
+  const longTokens = longContextTokens(input.windowTokens)
+  const isLong = context >= longTokens && isSmaller
   const growth = input.growthPerPrompt ?? 0
-  const isNearing = !isLong && slipTokens !== undefined && growth > 0 && context + growth >= slipTokens && isSmaller
+  const isNearing = !isLong && growth > 0 && context + growth >= longTokens && isSmaller
 
   return {
     contextTokens: context,
@@ -157,8 +164,7 @@ export function advise(input: AdviceInput): Advice | undefined {
     isCheaper,
     isLong,
     isNearing,
-    ...(slipTokens === undefined ? {} : { slipTokens }),
-    isSlipLearned: input.slip !== undefined,
+    longTokens,
     isSuggested: isCheaper || isLong || isNearing,
   }
 }
@@ -233,7 +239,7 @@ export function adviceFor(facts: SessionFacts): Advice | undefined {
     ...(profile?.rebuildTokens === undefined ? {} : { rebuildTokens: profile.rebuildTokens }),
     ...(lapse === undefined ? {} : { lapseChance: lapse }),
     ...(left === undefined ? {} : { promptsLeft: left }),
-    ...(profile?.slip === undefined ? {} : { slip: profile.slip }),
+    windowTokens: context.window,
     ...(growth === undefined ? {} : { growthPerPrompt: growth }),
   })
 }
@@ -253,23 +259,16 @@ export function isHandoffWorthIt(facts: SessionFacts): boolean {
 const prompts = (count: number): string => `${count} ${count === 1 ? 'prompt' : 'prompts'}`
 
 /**
- * Why a new chat would answer better, in full and short: past where the
- * answers slip, or a prompt from it. From the person's own sessions where
- * they show it, else the general rule.
+ * Why a new chat would answer better, in full and short: past where a
+ * context counts as long, or a prompt from it.
  */
 function slipWords(advice: Advice): [string, string] {
   const context = tokensShort(advice.contextTokens)
-  const slip = tokensShort(advice.slipTokens ?? LONG_CONTEXT_TOKENS)
+  const long = tokensShort(advice.longTokens)
 
-  if (advice.isNearing) {
-    return advice.isSlipLearned
-      ? [`Context ${context}, about a prompt from ${slip}, where your answers start to slip.`, `About a prompt from ${slip}, where your answers slip.`]
-      : [`Context ${context}, about a prompt from ${slip}, where answers may lose track of earlier details.`, `About a prompt from ${slip}, where answers may lose track.`]
-  }
-
-  return advice.isSlipLearned
-    ? [`Long context (${context}): in your sessions, answers start to slip past about ${slip}.`, `Long context (${context}): your answers slip past about ${slip}.`]
-    : [`Long context (${context}): answers may lose track of earlier details.`, `Long context (${context}): answers may lose track.`]
+  return advice.isNearing
+    ? [`Context ${context}, about a prompt from ${long}, where long contexts can lose track of earlier details.`, `About a prompt from ${long}, where long contexts can lose track.`]
+    : [`Long context (${context}): long contexts can lose track of earlier details.`, `Long context (${context}): it can lose track of details.`]
 }
 
 /**
@@ -302,7 +301,7 @@ export function adviceLine(advice: Advice, columns: number, reserved = 0): strin
     : [
         ...(advice.isLong
           ? [
-              `A new chat is likely cheaper, and long contexts lose track of earlier details: every request here re-reads ${context}, a new chat starts at about ${fresh} and ${payback}.${ready}`,
+              `A new chat is likely cheaper, and long contexts can lose track of earlier details: every request here re-reads ${context}, a new chat starts at about ${fresh} and ${payback}.${ready}`,
             ]
           : []),
         `A new chat is likely cheaper: every request here re-reads ${context}, a new chat starts at about ${fresh} and ${payback}.${ready}`,

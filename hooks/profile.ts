@@ -1,8 +1,7 @@
 // What the mod learns from the person's own past sessions, for the new-chat
 // hint: how many requests their prompts take, how fast a context grows, what
 // a new chat reads back in its first prompt, how long their sessions last,
-// how often they are away longer than the cache lives, and from what context
-// size their answers start to slip. Pure: the log folder is read by the
+// and how often they are away longer than the cache lives. Pure: the log folder is read by the
 // recorder, which keeps one short summary per session in history.json.
 //
 // Every figure needs enough history behind it. Below that it is left
@@ -20,13 +19,6 @@ export const MIN_SESSIONS = 5
 export const MIN_PROMPTS = 20
 /** Gaps between prompts needed before the chance of a lapse counts. */
 export const MIN_GAPS = 20
-/** Prompts with slip signals needed before a slip point is looked for. */
-export const MIN_SLIP_PROMPTS = 120
-/** ...and in each band of SLIP_STEP tokens compared. */
-export const MIN_SLIP_GROUP = 20
-/** Slip points are looked for in steps of this many tokens, from this many. */
-export const SLIP_STEP = 25_000
-export const MIN_SLIP_TOKENS = 50_000
 
 /** One prompt, as much of it as the learning needs. */
 export type PromptPoint = {
@@ -36,7 +28,12 @@ export type PromptPoint = {
   /** Time since the request before it ended. */
   idleMs?: number
   requests?: number
-  /** Signs the answers slipped: repeat reads, a correction, an interrupt. Absent on rows from before they were counted. */
+  /**
+   * Signs the answers slipped: repeat reads, a correction, an interrupt.
+   * Kept for study, not used: on real histories they rose with a session's
+   * length, not its context (see doc/new-chat-advice.md). Absent on rows
+   * from before they were counted.
+   */
   slip?: number
 }
 
@@ -53,8 +50,6 @@ export type SessionSummary = {
   prompts: PromptPoint[]
 }
 
-export type Slip = { tokens: number } | 'none'
-
 export type Profile = {
   sessions: number
   requestsPerPrompt?: number
@@ -66,8 +61,6 @@ export type Profile = {
   gaps: number[]
   /** Prompts per session. */
   lengths: number[]
-  /** From what context the answers slip; 'none' where enough history shows no rise. */
-  slip?: Slip
 }
 
 const num = (value: unknown): number | undefined =>
@@ -194,41 +187,6 @@ export function growths(contexts: ReadonlyArray<number | undefined>): number[] {
   return out
 }
 
-/**
- * From what context the answers slip: the smallest size where the share of
- * prompts with a slip signal is clearly higher (half again, and at least 5
- * points) than in the smallest third of contexts, both in the band of
- * SLIP_STEP tokens from there and in everything above it. 'none' where no
- * band of enough prompts shows it.
- */
-export function learnSlip(points: readonly PromptPoint[]): Slip | undefined {
-  const known = points
-    .filter((point): point is PromptPoint & { context: number; slip: number } => point.context !== undefined && point.slip !== undefined)
-    .sort((a, b) => a.context - b.context)
-
-  if (known.length < MIN_SLIP_PROMPTS) {
-    return undefined
-  }
-
-  const share = (group: readonly { slip: number }[]): number => group.filter(point => point.slip > 0).length / group.length
-  const third = Math.floor(known.length / 3)
-  const base = share(known.slice(0, third))
-  const floor = known[third]?.context ?? 0
-  const bar = Math.max(base * 1.5, base + 0.05)
-
-  const largest = known.at(-1)?.context ?? 0
-
-  for (let at = Math.max(MIN_SLIP_TOKENS, Math.ceil(floor / SLIP_STEP) * SLIP_STEP); at <= largest; at += SLIP_STEP) {
-    const band = known.filter(point => point.context >= at && point.context < at + SLIP_STEP)
-
-    if (band.length >= MIN_SLIP_GROUP && share(band) >= bar && share(known.filter(point => point.context >= at)) >= bar) {
-      return { tokens: at }
-    }
-  }
-
-  return 'none'
-}
-
 /** Everything the summaries teach, each figure only where enough history stands behind it. */
 export function learnProfile(sessions: readonly SessionSummary[]): Profile {
   const used = sessions.filter(session => session.prompts.length > 0)
@@ -266,12 +224,6 @@ export function learnProfile(sessions: readonly SessionSummary[]): Profile {
 
   if (firstGrowth !== undefined) {
     profile.rebuildTokens = Math.round(Math.max(0, firstGrowth - (growth ?? 0)))
-  }
-
-  const slip = learnSlip(points)
-
-  if (slip !== undefined) {
-    profile.slip = slip
   }
 
   return profile

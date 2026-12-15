@@ -36,7 +36,7 @@ Read what `validate` prints under `hooks:` and `calls:`. A new hook, `$` call, e
 | `hooks/steps.ts`, `hooks/subagents.ts`, `hooks/rows.ts` | Pricing each request and building the log rows |
 | `hooks/warm.ts` | Keeping the cache warm: when a renewal is due, how it went, and the cache clock after it |
 | `hooks/advice.ts`, `hooks/handoff.ts` | Carry on or start a new chat: the cost of each way, the hint's words, and the request that writes a handoff prompt |
-| `hooks/profile.ts` | What the new-chat hint learns from past sessions' logs (kept in `history.json`), and the slip signs counted per prompt |
+| `hooks/profile.ts` | What the new-chat hint learns from past sessions' logs (kept in `history.json`), and the slip signs counted per prompt (kept for study, not used) |
 | `hooks/digest.ts` | Past transcripts cut down to a digest (the same lines `io.sh digest` and `io.ps1 digest` print) and summed up per prompt for the learning |
 | `hooks/prices.ts`, `hooks/pricing.ts` | The dated price table (data only) and the arithmetic over it |
 | `hooks/logbook.ts` | The log folder: appending, segments, the viewer's data copies, the index |

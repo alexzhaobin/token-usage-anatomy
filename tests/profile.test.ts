@@ -6,7 +6,6 @@ import {
   isFromHandoff,
   lapseChance,
   learnProfile,
-  learnSlip,
   parseHistory,
   parseLogRows,
   promptsLeft,
@@ -70,7 +69,6 @@ describe('learnProfile', () => {
 
   test('learns the requests, the growth and what a new chat reads back beyond it', () => {
     expect(profile).toMatchObject({ sessions: 6, requestsPerPrompt: 8, growthPerPrompt: 6_000, rebuildTokens: 34_000 })
-    expect(profile.slip).toBeUndefined()
   })
 
   test('the chance of a lapse, from the gaps between prompts', () => {
@@ -94,22 +92,6 @@ describe('learnProfile', () => {
 
   test('too little history teaches nothing', () => {
     expect(learnProfile([session(40_000)])).toEqual({ sessions: 1, gaps: [TEN_MINUTES, TEN_MINUTES, TEN_MINUTES, 2 * HOUR], lengths: [5] })
-  })
-})
-
-describe('learnSlip', () => {
-  // One prompt every 1k of context up to 299k: one in ten slips, and one in
-  // two from 176k.
-  const points = (from: number): PromptPoint[] =>
-    Array.from({ length: 300 }, (_, i) => ({ n: i + 1, context: i * 1_000, slip: (i * 1_000 >= from ? i % 2 === 0 : i % 10 === 0) ? 1 : 0 }))
-
-  test('finds the band where the slips rise and stay up', () => {
-    expect(learnSlip(points(176_000))).toEqual({ tokens: 175_000 })
-  })
-
-  test('says none where they never rise, and nothing on too few prompts', () => {
-    expect(learnSlip(points(1_000_000))).toBe('none')
-    expect(learnSlip(points(176_000).slice(0, 100))).toBeUndefined()
   })
 })
 
