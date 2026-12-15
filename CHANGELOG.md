@@ -4,6 +4,10 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/analyse-history.mjs` runs the checks behind the new-chat hint on your own history: cost by context size, and the slip signs by context size and prompt number. `doc/new-chat-advice.md` adds what a real history showed: a bigger context costs more because it is re-read on every request, not because a prompt does more work, and what the quality check cannot rule out.
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

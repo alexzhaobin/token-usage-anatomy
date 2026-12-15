@@ -44,6 +44,16 @@ The **payback** is the number of prompts until a new chat has cost less in total
 
 **Growth is left out of the cost.** The context grows with each prompt, but both chats grow by the same work, so growth cancels out of the comparison. It is used for answer quality instead (below).
 
+### What a real history shows
+
+The comparison assumes that a bigger context costs more only because every request reads it again, and that the work per prompt is the same either way. On a real history of nearly 1,900 logged prompts, that held:
+
+- **The work per prompt stayed flat.** Prompts took a median of 3 to 5 requests and wrote 2k to 3k tokens of output at every context size, from under 100k to past 400k.
+- **The cost per prompt rose with the context.** A prompt past 400k cost about 4 times one at 50k to 100k.
+- **The rise was the re-reading.** Reading the context back from the cache was about a third of the cost below 100k, and two thirds or more past 200k. Each request cost a fixed part plus about 0.13 input tokens' worth per token of context, which is what cache reads (0.1) and the occasional write add up to.
+
+So nothing suggests that a long context makes the model do more work per prompt, as losing track of the middle might: more requests to find what it lost, or longer answers. A long context costs more because it is read again on every request.
+
 ## 2. Answer quality: a long context
 
 A long context can lose track of details in the middle of the conversation. That has no price to work out, so past a fixed size the hint speaks up whatever the cost says, as long as the new chat would start at least 30k tokens smaller. The size depends on the context window: 400k tokens, or three quarters of a smaller window (150k in a 200k window). It reads "Long context (450k): long contexts can lose track of earlier details."
@@ -71,9 +81,17 @@ Tested on a real history of nearly 3,000 prompts, the signs did not measure answ
 - **Repeat reads were most of the signs, and almost all were quick re-checks.** Nine in ten re-read a file read within the last 25k tokens, to check it before an edit, not because it had drifted out of reach.
 - **They rose with a session's length, not its context.** Fitted on both (logistic regression), the prompt number explained the rise and the context size added nothing. A compaction shrinks the context but not the session's length, which is what tells the two apart.
 - **Corrections and interrupts, the closer signs of a worse answer, did not rise with context at all,** up to and past 500k. They were too few to rule out a small rise.
-- **Neither the 25k bands nor a logistic regression on context size predicted the signs in sessions held out from the fit** better than one rate for every prompt.
+- **Neither the 25k bands nor a logistic regression on context size predicted the signs in sessions held out from the fit** better than one rate for every prompt. The prompt number did slightly better.
 
-So a learned size would have followed session length, not quality. The fixed size stays because long contexts can lose detail in general; 400k keeps it from showing on most prompts of a 1M window. The signs are still counted, and kept in `history.json`, so the question can be asked again once enough corrections build up.
+What this cannot rule out:
+
+- **A smaller rise in corrections.** With so few of them, a rate that grew by half or more from 100k to 500k is ruled out, but a smaller rise is not.
+- **Worse answers nobody corrected.** A subtly wrong answer that was accepted, or rework that came later as an ordinary prompt, leaves no sign.
+- **Sessions given up on.** A session that went badly early may have been abandoned before its context grew, leaving the large contexts to the sessions that went well.
+
+So the history gives no reason to warn about quality earlier than the fixed size, but it does not prove quality holds in a long context either.
+
+So a learned size would have followed session length, not quality. The fixed size stays because long contexts can lose detail in general. It is 400k in a 1M window because 150k, first chosen for a 200k window where it is three quarters full, was passed by about three quarters of the prompts in the same history: a notice that is nearly always on gets ignored. Past 400k it was about a quarter of the prompts. Below 400k, the cost side still suggests a new chat whenever one is cheaper. The signs are still counted, and kept in `history.json`, so the question can be asked again once enough corrections build up.
 
 Tool errors were checked as a sign too and left out: most are failing tests and commands, not lost track.
 
@@ -135,6 +153,7 @@ A chat counts as **started from a handoff** (`fromHandoff` on its first prompt r
 | `hooks/rows.ts` | The new log fields: `repeatReads`, `isCorrection`, `fromHandoff` |
 | `tests/advice.test.ts`, `tests/profile.test.ts`, `tests/digest.test.ts`, `tests/recorder.test.ts` | Worked examples of each rule |
 | `tests/fixtures/digest.ts` | A synthetic transcript with every case and trap, and the digest expected from it |
+| `scripts/analyse-history.mjs` | The checks above, run on your own history (below) |
 
 ## Defaults and limits
 
@@ -146,5 +165,25 @@ A chat counts as **started from a handoff** (`fromHandoff` on its first prompt r
 | Session's own prompts before its figures replace history's | 3 | `OWN_PROMPTS` |
 | Requests per prompt before this session or history says | 4 | `REQUESTS_PER_PROMPT` |
 | Handoff size before one is written | 1k tokens | `HANDOFF_TOKENS` |
+
+Until a figure is learned, the hint uses:
+
+| Figure | Until learned | Leans toward |
+|---|---|---|
+| Requests per prompt | This session's own mean, or 4 before its first prompt is done. Most prompts make several tool calls; 4 sits below a typical history, so the saving is not overstated | Carrying on, slightly |
+| Rebuild | 0: a new chat is taken to read nothing back | A new chat |
+| Lapse chance | 0: the cache is taken never to lapse between prompts | Carrying on |
+| Prompts to come | No limit | A new chat |
+| Growth per prompt | This session's own median, else none, and no "a prompt early" hint | Saying nothing early |
+
+The rebuild and the lapse chance lean opposite ways and roughly cancel out.
+
+## Check it on your own history
+
+`scripts/analyse-history.mjs` runs the checks this note describes on the history on your computer, and prints tables: cost by context size from the mod's logs, and the slip signs by context size and prompt number from Claude Code's transcripts, with the held-out comparison. It reads only local files, writes nothing and sends nothing. Reading every transcript takes about as long as the first learning run.
+
+```
+node --experimental-strip-types --no-warnings scripts/analyse-history.mjs
+```
 
 What the hint still cannot know is what the old conversation holds that a 600-word handoff does not carry. That is why it speaks up only when the gap is wide. It is a prompt to consider, not a rule.

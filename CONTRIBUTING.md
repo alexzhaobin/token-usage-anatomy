@@ -44,6 +44,7 @@ Read what `validate` prints under `hooks:` and `calls:`. A new hook, `$` call, e
 | `hooks/band.tsx`, `hooks/format.ts`, `hooks/theme.ts` | The chart above the prompt |
 | `assets/viewer.html` | The viewer page: one file, no libraries |
 | `types/index.d.ts` | The state contract `validate` holds the module to |
+| `scripts/analyse-history.mjs` | The checks behind the new-chat hint's assumptions, run on your own history (see `doc/new-chat-advice.md`) |
 
 ### Rules the code keeps
 
