@@ -4,6 +4,10 @@ All notable changes to this mod are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- The chart's hint and offer buttons carry a number and are drawn `1: Write handoff`, `2: Turn on`, `3: No thanks`: typing the number into an empty prompt box presses the button, so they can be answered in a terminal that reports no clicks. A click still works. The numbers count on in the order the buttons are drawn, so no two share one. While one shows, that digit typed first into an empty prompt box answers the button and is not typed.
+
 ## [0.5.0] - 2026-12-15
 
 ### Added

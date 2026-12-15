@@ -272,6 +272,9 @@ const rowsOf = (world: World, path = LOG): Array<Record<string, unknown>> =>
 
 const promptRows = (world: World) => rowsOf(world).filter(row => row.kind === 'prompt')
 
+/** A drawn Button's number, label and whether it is drawn plain (`1: Turn on`). */
+const numbered = (button: { props: Record<string, unknown> } | undefined) => [button?.props.hotkey, button?.props.label, button?.props.plain]
+
 describe('a prompt, end to end', () => {
   test('becomes one priced row, enriched from the transcript', async ($, on) => {
     const world = standIn(on)
@@ -637,6 +640,10 @@ describe('keeping the cache warm', () => {
     expect(await ui.find(OFFER)).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /renewed/ })).toBeUndefined()
 
+    // Each answer has a number, drawn `1: Turn on`: its digit in an empty prompt presses it, as a click does.
+    expect(numbered(await ui.find({ key: 'keepwarm-on' }))).toEqual(['1', 'Turn on', true])
+    expect(numbered(await ui.find({ key: 'keepwarm-no' }))).toEqual(['2', 'No thanks', true])
+
     // Turn on: the setting changes as in /config, and the offer is gone.
     await ui.press({ key: 'keepwarm-on' })
     expect(changes).toEqual([{ key: 'token-usage-anatomy.keepWarm', value: 2 }])
@@ -930,6 +937,10 @@ describe('a handoff prompt for a new chat', () => {
       'A new chat is likely cheaper: every request here re-reads 200k, a new chat starts at about 21k and pays back within 2 prompts. ',
     )
     expect((await ui.find({ key: 'handoff' }))?.props.label).toBe('Write handoff')
+    // The hint's button comes first, so the offer under it counts on from 2: no two buttons share a digit.
+    expect(numbered(await ui.find({ key: 'handoff' }))).toEqual(['1', 'Write handoff', true])
+    expect(numbered(await ui.find({ key: 'keepwarm-on' }))).toEqual(['2', 'Turn on', true])
+    expect(numbered(await ui.find({ key: 'keepwarm-no' }))).toEqual(['3', 'No thanks', true])
     await ui.press({ key: 'handoff' })
     await until(() => world.toasts.length === 1)
     expect(world.handoffs).toBe(1)
@@ -1039,6 +1050,8 @@ describe('a handoff prompt for a new chat', () => {
     expect(await ui.find(OFFER)).toBeUndefined()
     await ui.press({ key: 'keepwarm-no' })
     expect(await ui.find(OFFER)).toBeDefined()
+    expect(numbered(await ui.find({ key: 'autohandoff-on' }))).toEqual(['2', 'Turn on', true])
+    expect(numbered(await ui.find({ key: 'autohandoff-no' }))).toEqual(['3', 'No thanks', true])
 
     await ui.press({ key: 'autohandoff-on' })
     expect(await ui.find(OFFER)).toBeUndefined()

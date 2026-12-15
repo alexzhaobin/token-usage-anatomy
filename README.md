@@ -64,7 +64,7 @@ So just before the cache lapses, the mod can have Claude Code send one small req
 
 **It is off until you turn it on**, because it spends tokens on your behalf. There are four ways:
 
-- the chart offers it, with **Turn on** and **No thanks** buttons; after a no it asks again a day later, in whichever session is open then;
+- the chart offers it, with **Turn on** and **No thanks** buttons, each with a number (`1: Turn on`): click one, or type its number into an empty prompt box; after a no it asks again a day later, in whichever session is open then;
 - `/token-anatomy keepwarm on` (or a number from 1 to 12 in place of `on`); `/token-anatomy keepwarm off` turns it off again. Either way the choice holds for every session you start afterwards;
 - the `keepWarm` setting (see [Settings](#settings));
 - its switch on [the viewer page](#the-viewer-page).
@@ -100,19 +100,19 @@ Every model request re-sends the whole conversation, so a long conversation is p
 The mod works out where that point is from the session's own numbers: the context now, what is preloaded, how many requests your prompts take, the cache's state and lifetime, and the model's prices. When a new chat is clearly ahead, the chart says so:
 
 ```
-A new chat is likely cheaper: every request here re-reads 200k, a new chat starts at about 21k and pays back within 2 prompts.  [Write handoff]
+A new chat is likely cheaper: every request here re-reads 200k, a new chat starts at about 21k and pays back within 2 prompts. 1: Write handoff
 ```
 
 and once the cache has gone cold:
 
 ```
-Cache cold: your next prompt here writes 200k again. A new chat from the saved handoff starts at about 20.1k.  [Copy handoff]
+Cache cold: your next prompt here writes 200k again. A new chat from the saved handoff starts at about 20.1k. 1: Copy handoff
 ```
 
 Cost is not all of it. A long context can lose track of details in the middle of the conversation. That has no price to work out, so past 400k tokens (or three quarters of a smaller window: 150k in a 200k one) the chart speaks up whatever the cost says, as long as a new chat would start at least 30k tokens smaller. The size is fixed: signs of slipping answers in real sessions rose with a session's length, not its context, so there was nothing reliable to learn ([doc/new-chat-advice.md](doc/new-chat-advice.md)). The hint also comes a prompt early, when the context would pass that size within one prompt at its usual growth, so the handoff is written while the answers are still good:
 
 ```
-Long context (420k): long contexts can lose track of earlier details. A new chat from a handoff starts at about 21k.  [Write handoff]
+Long context (420k): long contexts can lose track of earlier details. A new chat from a handoff starts at about 21k. 1: Write handoff
 ```
 
 Where a new chat is cheaper as well, the cost hint says both, if it fits.

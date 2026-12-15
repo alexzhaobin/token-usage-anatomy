@@ -264,8 +264,8 @@ export type BandActions = {
   declineAutoHandoff: () => void
 }
 
-/** The cells the handoff button takes beside the hint. */
-const ADVICE_BUTTON = 18
+/** The cells the handoff button takes beside the hint: a space, then `1: Write handoff`. */
+const ADVICE_BUTTON = 17
 
 /** The offer to write a handoff before the cache lapses, shortened where it would take more than two rows. */
 export function autoOfferLine(columns: number): string {
@@ -276,8 +276,8 @@ export function autoOfferLine(columns: number): string {
   return full.length + OFFER_BUTTONS <= columns * 2 ? full : short
 }
 
-/** The cells the offer's two buttons take beside its sentence. */
-const OFFER_BUTTONS = 26
+/** The cells the offer's two buttons take beside its sentence: a space, `1: Turn on`, two spaces, `2: No thanks`. */
+const OFFER_BUTTONS = 25
 
 /** The offer to keep the cache warm, shortened where the full sentence would take more than two rows. */
 export function offerLine(count: number, columns: number): string {
@@ -422,6 +422,13 @@ export function drawBand(
   const offerText = view.offer === undefined ? undefined : offerLine(view.offer.count, view.columns)
   const autoOfferText = view.autoOffer === true ? autoOfferLine(view.columns) : undefined
   const adviceText = view.advice === undefined ? undefined : adviceLine(view.advice, view.columns, ADVICE_BUTTON)
+  // A number on each button of a hint or an offer, counted in the order drawn so no two share one: a
+  // click presses it, and so does its digit typed into an empty prompt, where the terminal reports no clicks.
+  let numbered = 0
+  const nextNumber = (): string => String(++numbered)
+  const handoffNumber = adviceText === undefined ? undefined : nextNumber()
+  const offerNumbers = offerText === undefined ? undefined : { on: nextNumber(), no: nextNumber() }
+  const autoOfferNumbers = autoOfferText === undefined ? undefined : { on: nextNumber(), no: nextNumber() }
   const rowsBeside =
     titleRows +
     (preloaded === undefined ? 0 : rowsFor(preloaded.length, view.columns)) +
@@ -549,26 +556,26 @@ export function drawBand(
       ) : null}
       {rebuiltText === undefined ? null : <Text dimColor>{rebuiltText}</Text>}
       {contextText === undefined ? null : <Text dimColor>{contextText}</Text>}
-      {adviceText === undefined || view.advice === undefined ? null : (
+      {adviceText === undefined || view.advice === undefined || handoffNumber === undefined ? null : (
         <Box flexDirection="row" flexWrap="wrap">
           <Text>{adviceText} </Text>
-          <Button key="handoff" label={view.advice.hasHandoff ? 'Copy handoff' : 'Write handoff'} onPress={actions.handoff} />
+          <Button key="handoff" plain hotkey={handoffNumber} label={view.advice.hasHandoff ? 'Copy handoff' : 'Write handoff'} onPress={actions.handoff} />
         </Box>
       )}
-      {offerText === undefined ? null : (
+      {offerText === undefined || offerNumbers === undefined ? null : (
         <Box flexDirection="row" flexWrap="wrap">
           <Text>{offerText} </Text>
-          <Button key="keepwarm-on" label="Turn on" onPress={actions.enableKeepWarm} />
-          <Text> </Text>
-          <Button key="keepwarm-no" label="No thanks" onPress={actions.declineKeepWarm} />
+          <Button key="keepwarm-on" plain hotkey={offerNumbers.on} label="Turn on" onPress={actions.enableKeepWarm} />
+          <Text>{'  '}</Text>
+          <Button key="keepwarm-no" plain hotkey={offerNumbers.no} label="No thanks" onPress={actions.declineKeepWarm} />
         </Box>
       )}
-      {autoOfferText === undefined ? null : (
+      {autoOfferText === undefined || autoOfferNumbers === undefined ? null : (
         <Box flexDirection="row" flexWrap="wrap">
           <Text>{autoOfferText} </Text>
-          <Button key="autohandoff-on" label="Turn on" onPress={actions.enableAutoHandoff} />
-          <Text> </Text>
-          <Button key="autohandoff-no" label="No thanks" onPress={actions.declineAutoHandoff} />
+          <Button key="autohandoff-on" plain hotkey={autoOfferNumbers.on} label="Turn on" onPress={actions.enableAutoHandoff} />
+          <Text>{'  '}</Text>
+          <Button key="autohandoff-no" plain hotkey={autoOfferNumbers.no} label="No thanks" onPress={actions.declineAutoHandoff} />
         </Box>
       )}
       <Box flexDirection="row" flexWrap="wrap">
